@@ -6767,6 +6767,13 @@ async def _run_task_impl(task_id: str) -> None:
                 elif hasattr(provider, "chat_call"):
                     try:
                         answer = provider.chat_call(record.instruction, history=history, system_prompt=sys_prompt)
+                        from .providers.limits import provider_logger as _prov_logger
+                        _prov_logger.info(
+                            "CHAT_PROVIDER task_id=%s provider=%s model=%s",
+                            task_id,
+                            getattr(provider, "last_provider", None) or (provider.name() if hasattr(provider, "name") else type(provider).__name__),
+                            getattr(provider, "last_model", "") or getattr(provider, "_model", "") or "unknown",
+                        )
                     except Exception as exc:  # noqa: BLE001 — LIVE-REPLAY (Stream 4): a real-provider
                         # failure (live: FreePi HTTP 429) must fail honestly,
                         # never silently fall back to the mock provider —
@@ -7650,6 +7657,51 @@ def _live_observation_factory(record: TaskRecord) -> _LiveObservation:
     return _LiveObservation(record.task_id, session_id=record.session_id, tab_id=tab)
 
 
+def _configured_fallbacks(exclude_provider: str = "") -> list[Any]:
+    """Build ordered fallback providers (Groq if available, then custom OpenAI-compatible)."""
+    from . import config
+
+    fallbacks: list[Any] = []
+    if exclude_provider != "groq" and getattr(config, "GROQ_API_KEY", ""):
+        try:
+            from .providers.groq import GroqProvider
+
+            fallbacks.append(GroqProvider(api_key=config.GROQ_API_KEY))
+        except Exception:
+            pass
+
+    cf_url = getattr(config, "CUSTOM_FALLBACK_BASE_URL", "")
+    cf_key = getattr(config, "CUSTOM_FALLBACK_API_KEY", "")
+    if not cf_key:
+        try:
+            from .providers.provider_settings import _stored_llm_key
+            cf_key = _stored_llm_key("CUSTOM_FALLBACK_API_KEY")
+        except Exception:
+            cf_key = ""
+    cf_model = getattr(config, "CUSTOM_FALLBACK_MODEL", "")
+    if exclude_provider != "custom_fallback" and cf_url and cf_key and cf_model:
+        try:
+            from .providers.openai_compatible import OpenAICompatibleProvider
+
+            alt = getattr(config, "CUSTOM_FALLBACK_ALT_MODEL", "")
+            fallbacks.append(
+                OpenAICompatibleProvider(
+                    api_key=cf_key,
+                    base_url=cf_url,
+                    model=cf_model,
+                    fallback_models=[alt] if alt else None,
+                    timeout_s=float(getattr(config, "CUSTOM_FALLBACK_TIMEOUT_S", 45.0)),
+                    provider_name=getattr(config, "CUSTOM_FALLBACK_NAME", "100milionseek"),
+                    rpm_limit=int(getattr(config, "CUSTOM_FALLBACK_RPM", 5)),
+                    max_concurrent=int(getattr(config, "CUSTOM_FALLBACK_MAX_CONCURRENT", 5)),
+                    track_cooldown=True,
+                )
+            )
+        except Exception:
+            pass
+    return fallbacks
+
+
 def _provider_for_config(skip_ollama: bool = False):
     """Pick a planner provider. Explicit mock wins even with keys present.
 
@@ -7706,9 +7758,15 @@ def _provider_for_config(skip_ollama: bool = False):
         return OllamaProvider()
     if provider_settings.active():
         try:
-            return provider_settings.provider_for_runtime()
+            primary = provider_settings.provider_for_runtime()
         except ProviderUnavailable:
             raise
+        if getattr(primary, "provider_name", "") == "antseed":
+            fallbacks = _configured_fallbacks(exclude_provider="antseed")
+            if fallbacks:
+                from .providers.fallback_chain import FallbackProviderChain
+                return FallbackProviderChain([primary, *fallbacks])
+        return primary
     from .providers.mock import MockProvider
     if config.PROVIDER == "mock" and getattr(config, "PROVIDER_EXPLICIT_MOCK", False):
         return MockProvider()
@@ -7727,12 +7785,18 @@ def _provider_for_config(skip_ollama: bool = False):
         )
     if config.PROVIDER == "antseed" and config.ANTSEED_API_KEY_ENV:
         from .providers.openai_compatible import OpenAICompatibleProvider
-        return OpenAICompatibleProvider(
+        primary = OpenAICompatibleProvider(
             api_key=config.ANTSEED_API_KEY_ENV,
             base_url=config.ANTSEED_BASE_URL,
             model=config.ANTSEED_MODEL or None,
             provider_name="antseed",
+            track_cooldown=True,
         )
+        fallbacks = _configured_fallbacks(exclude_provider="antseed")
+        if fallbacks:
+            from .providers.fallback_chain import FallbackProviderChain
+            return FallbackProviderChain([primary, *fallbacks])
+        return primary
     if config.PROVIDER == "groq" and config.GROQ_API_KEY:
         from .providers.groq import GroqProvider
         return GroqProvider(api_key=config.GROQ_API_KEY)
@@ -7753,6 +7817,12 @@ def _provider_for_config(skip_ollama: bool = False):
     if config.GEMINI_API_KEY:
         from .providers.gemini import GeminiProvider
         return GeminiProvider(api_key=config.GEMINI_API_KEY)
+    custom_only = _configured_fallbacks(exclude_provider="antseed")
+    if custom_only:
+        if len(custom_only) > 1:
+            from .providers.fallback_chain import FallbackProviderChain
+            return FallbackProviderChain(custom_only)
+        return custom_only[0]
     # C2: no real provider could be built and mock was not explicitly
     # chosen — fail loudly instead of silently serving canned mock
     # answers. The message names the fix; callers surface it as a
@@ -7807,6 +7877,14 @@ def _real_planner(record: TaskRecord):
             pass
         # exclude_none keeps the WebSocket payload aligned with the TS contract:
         # unset optional params are omitted, never serialized as JSON null.
-        return plan_from_observation(instruction=instruction, payload=pf, provider=provider, history=history, working_memory=wm, allowed_domains=(working_memory or {}).get("allowed_domains")).model_dump(by_alias=True, exclude_none=True)
+        res = plan_from_observation(instruction=instruction, payload=pf, provider=provider, history=history, working_memory=wm, allowed_domains=(working_memory or {}).get("allowed_domains")).model_dump(by_alias=True, exclude_none=True)
+        from .providers.limits import provider_logger as _prov_logger
+        _prov_logger.info(
+            "PLANNER_PROVIDER task_id=%s provider=%s model=%s",
+            record.task_id,
+            getattr(provider, "last_provider", None) or (provider.name() if hasattr(provider, "name") else type(provider).__name__),
+            getattr(provider, "last_model", "") or getattr(provider, "_model", "") or "unknown",
+        )
+        return res
 
     return planner

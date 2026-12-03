@@ -19,8 +19,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.parse
+from collections import deque
 from typing import Any, Optional
 
 import httpx
@@ -29,9 +31,22 @@ from ..privacy import PrivacyFilteredPayload
 from ..planner import SYSTEM_FRAME, build_prompt
 from .errors import ProviderUnavailable
 from .gemini import extract_json_from_text
-from .limits import log_provider_call
+from .limits import log_provider_call, parse_retry_headers, parse_retry_seconds
 
 _DEFAULT_TIMEOUT_S = 30.0
+
+_LIMIT_LOCK = threading.Lock()
+_COOLDOWN_UNTIL: dict[str, float] = {}
+_REQUEST_WINDOWS: dict[str, deque[float]] = {}
+_CONCURRENCY_SEMS: dict[tuple[str, int], threading.Semaphore] = {}
+
+
+def reset_rate_limits_for_tests() -> None:
+    """Clear per-endpoint rate-limit/cooldown state (tests only)."""
+    with _LIMIT_LOCK:
+        _COOLDOWN_UNTIL.clear()
+        _REQUEST_WINDOWS.clear()
+        _CONCURRENCY_SEMS.clear()
 
 # Hatch VM egress (Stream D2, 2026-12-03): in this VM outbound HTTPS
 # goes through an authenticated egress proxy, and the proxy MITMs TLS
@@ -200,6 +215,10 @@ class OpenAICompatibleProvider:
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         transport: Any = None,
         provider_name: str = "deepai",
+        fallback_models: Optional[list[str]] = None,
+        rpm_limit: int = 0,
+        max_concurrent: int = 0,
+        track_cooldown: bool = False,
     ) -> None:
         self._api_key = api_key or ""
         self.base_url = validate_base_url(base_url)
@@ -212,6 +231,10 @@ class OpenAICompatibleProvider:
         # must be loopback (a local gateway), a pinned provider host, or
         # a host on the domain allow-list (PRIVAGENT_ALLOWED_DOMAINS).
         self._model = (model or "").strip()
+        self._fallback_models = [m.strip() for m in (fallback_models or []) if isinstance(m, str) and m.strip()]
+        self._rpm_limit = max(0, int(rpm_limit or 0))
+        self._max_concurrent = max(0, int(max_concurrent or 0))
+        self._track_cooldown = bool(track_cooldown or self._rpm_limit > 0)
         self._timeout_s = timeout_s
         self.provider_name = provider_name
         if transport is not None:
@@ -396,13 +419,69 @@ class OpenAICompatibleProvider:
     # Shared completion plumbing
     # ------------------------------------------------------------------ #
 
+    def _cooldown_remaining(self) -> float:
+        if not self._track_cooldown:
+            return 0.0
+        with _LIMIT_LOCK:
+            return max(0.0, _COOLDOWN_UNTIL.get(self.base_url, 0.0) - time.monotonic())
+
+    def _set_cooldown(self, seconds: float) -> None:
+        if not self._track_cooldown or seconds <= 0:
+            return
+        with _LIMIT_LOCK:
+            until = time.monotonic() + seconds
+            if until > _COOLDOWN_UNTIL.get(self.base_url, 0.0):
+                _COOLDOWN_UNTIL[self.base_url] = until
+
+    def _acquire_limits(self, context: str) -> Optional[threading.Semaphore]:
+        rem = self._cooldown_remaining()
+        if rem > 0:
+            raise ProviderUnavailable(
+                f"{context}: provider {self.provider_name} is in cooldown for {max(1, int(round(rem)))}s."
+            )
+        sem: Optional[threading.Semaphore] = None
+        if self._max_concurrent > 0:
+            with _LIMIT_LOCK:
+                key = (self.base_url, self._max_concurrent)
+                sem = _CONCURRENCY_SEMS.get(key)
+                if sem is None:
+                    sem = threading.Semaphore(self._max_concurrent)
+                    _CONCURRENCY_SEMS[key] = sem
+            if not sem.acquire(timeout=2.0):
+                raise ProviderUnavailable(
+                    f"{context}: concurrency limit ({self._max_concurrent}) reached on {self.provider_name}."
+                )
+        try:
+            if self._rpm_limit > 0:
+                while True:
+                    with _LIMIT_LOCK:
+                        now = time.monotonic()
+                        win = _REQUEST_WINDOWS.setdefault(self.base_url, deque())
+                        while win and (now - win[0]) >= 60.0:
+                            win.popleft()
+                        if len(win) < self._rpm_limit:
+                            win.append(now)
+                            break
+                        wait_s = 60.0 - (now - win[0])
+                    if wait_s > 2.0:
+                        raise ProviderUnavailable(
+                            f"{context}: rate limit ({self._rpm_limit} rpm) reached on {self.provider_name}; retry in {max(1, int(round(wait_s)))}s."
+                        )
+                    time.sleep(max(0.05, wait_s))
+        except Exception:
+            if sem is not None:
+                sem.release()
+            raise
+        return sem
+
     def _completion(self, payload: dict[str, Any], context: str) -> tuple[str, dict[str, Any]]:
         """POST one chat completion; returns (content, response_body).
 
         On a 400 that looks like a `response_format` rejection, retries once
-        without the constraint. Raises ProviderUnavailable with an
-        operator-readable message — endpoint and status are safe to include;
-        the API key never is.
+        without the constraint. Supports optional alternative models, RPM
+        and concurrency limits, Retry-After cooldowns, and raises
+        ProviderUnavailable with an operator-readable message — the API key
+        is never included.
         """
         if not self._model:
             raise ProviderUnavailable(f"{context}: no model id is configured.")
@@ -410,44 +489,84 @@ class OpenAICompatibleProvider:
         # gateway whose host is not on the allow-list never receives the
         # API key.
         self._check_egress()
-        started = time.perf_counter()
 
-        try:
-            resp = self._client.post(
-                self._url("chat/completions"),
-                headers=self._headers(),
-                json=payload,
+        models_to_try = [self._model] + [m for m in self._fallback_models if m != self._model]
+        last_exc: ProviderUnavailable | None = None
+        fb_reason: Optional[str] = None
+
+        for idx, curr_model in enumerate(models_to_try):
+            call_payload = dict(payload)
+            call_payload["model"] = curr_model
+            started = time.perf_counter()
+            sem = self._acquire_limits(context)
+            try:
+                resp = self._client.post(
+                    self._url("chat/completions"),
+                    headers=self._headers(),
+                    json=call_payload,
+                )
+            except httpx.TimeoutException as exc:
+                self._log_fail(0, None, None, f"{context}: timeout after {int(self._timeout_s)}s", model=curr_model)
+                last_exc = ProviderUnavailable(
+                    f"{context}: request timed out after {int(self._timeout_s)}s."
+                )
+                if idx + 1 < len(models_to_try):
+                    fb_reason = f"{curr_model} timed out; trying {models_to_try[idx + 1]}"
+                    continue
+                self._set_cooldown(15.0)
+                raise last_exc from exc
+            except Exception as exc:
+                self._log_fail(0, None, None, f"{context}: {type(exc).__name__}", model=curr_model)
+                last_exc = ProviderUnavailable(f"{context}: {exc}")
+                if idx + 1 < len(models_to_try):
+                    fb_reason = f"{curr_model} errored; trying {models_to_try[idx + 1]}"
+                    continue
+                self._set_cooldown(15.0)
+                raise last_exc from exc
+            finally:
+                if sem is not None:
+                    sem.release()
+
+            if resp.status_code != 200:
+                try:
+                    recovered = self._handle_http_error(context, call_payload, resp, started, model=curr_model)
+                    if recovered is not None:
+                        return recovered  # response_format retry succeeded
+                except ProviderUnavailable as exc:
+                    last_exc = exc
+                    account_wide = resp.status_code in (401, 402, 403) or (
+                        resp.status_code == 429 and self._cooldown_remaining() >= 30.0
+                    )
+                    if not account_wide and idx + 1 < len(models_to_try):
+                        fb_reason = f"{curr_model} HTTP {resp.status_code}; trying {models_to_try[idx + 1]}"
+                        continue
+                    raise
+
+            body = _safe_json(resp)
+            content = _content_of(body)
+            self._record_success(body, started, model=curr_model, fallback_reason=fb_reason)
+            log_provider_call(
+                provider=self.name(),
+                model=curr_model,
+                request_duration_ms=self.last_latency_ms,
+                token_usage=self.last_usage,
+                http_status=200,
+                fallback_reason=self.fallback_reason,
             )
-        except httpx.TimeoutException as exc:
-            self._log_fail(0, None, None, f"{context}: timeout after {int(self._timeout_s)}s")
-            raise ProviderUnavailable(
-                f"{context}: request timed out after {int(self._timeout_s)}s."
-            ) from exc
-        except Exception as exc:
-            self._log_fail(0, None, None, f"{context}: {type(exc).__name__}")
-            raise ProviderUnavailable(f"{context}: {exc}") from exc
+            return content, body
 
-        if resp.status_code != 200:
-            recovered = self._handle_http_error(context, payload, resp, started)
-            if recovered is not None:
-                return recovered  # response_format retry succeeded
-        body = _safe_json(resp)
-        content = _content_of(body)
-        self._record_success(body, started)
-        log_provider_call(
-            provider=self.name(),
-            model=self._model,
-            request_duration_ms=self.last_latency_ms,
-            token_usage=self.last_usage,
-            http_status=200,
-            fallback_reason=None,
-        )
-        return content, body
+        raise last_exc or ProviderUnavailable(f"{context}: all configured models failed.")
 
     def _handle_http_error(
-        self, context: str, payload: dict[str, Any], resp: Any, started: float
+        self,
+        context: str,
+        payload: dict[str, Any],
+        resp: Any,
+        started: float,
+        model: Optional[str] = None,
     ) -> None:
         """All non-200 outcomes: raise, or return recovered (content, body)."""
+        curr_model = model or self._model
         err_text = (resp.text or "")[:200]
         dur_ms = int((time.perf_counter() - started) * 1000)
 
@@ -459,17 +578,16 @@ class OpenAICompatibleProvider:
                     self._url("chat/completions"), headers=self._headers(), json=degraded
                 )
             except Exception as exc:
-                self._log_fail(dur_ms, 400, {}, f"response_format rejected; retry errored: {type(exc).__name__}")
+                self._log_fail(dur_ms, 400, {}, f"response_format rejected; retry errored: {type(exc).__name__}", model=curr_model)
                 raise ProviderUnavailable(
                     f"{context}: retry without response_format failed: {exc}"
                 ) from exc
             if resp2.status_code == 200:
                 body = _safe_json(resp2)
-                self._record_success(body, started)
-                self.fallback_reason = "gateway rejected response_format; retried without it"
+                self._record_success(body, started, model=curr_model, fallback_reason="gateway rejected response_format; retried without it")
                 log_provider_call(
                     provider=self.name(),
-                    model=self._model,
+                    model=curr_model,
                     request_duration_ms=self.last_latency_ms,
                     token_usage=self.last_usage,
                     http_status=200,
@@ -477,53 +595,79 @@ class OpenAICompatibleProvider:
                 )
                 return _content_of(body), body
             err2 = (resp2.text or "")[:200]
-            self._log_fail(dur_ms, resp2.status_code, {}, f"retry without response_format -> HTTP {resp2.status_code}")
+            self._log_fail(dur_ms, resp2.status_code, {}, f"retry without response_format -> HTTP {resp2.status_code}", model=curr_model)
             raise ProviderUnavailable(f"{context}: HTTP {resp2.status_code} ({err2})")
 
-        self._log_fail(dur_ms, resp.status_code, {}, err_text)
+        self._log_fail(dur_ms, resp.status_code, {}, err_text, model=curr_model)
         err_msg = ""
+        retry_after_json = 0.0
         try:
             err_json = resp.json()
             if isinstance(err_json, dict) and "error" in err_json:
                 raw_e = err_json["error"]
-                err_msg = raw_e.get("message") if isinstance(raw_e, dict) else str(raw_e)
+                if isinstance(raw_e, dict):
+                    err_msg = raw_e.get("message") or ""
+                    if raw_e.get("retry_after_s") is not None:
+                        retry_after_json = float(raw_e["retry_after_s"])
+                else:
+                    err_msg = str(raw_e)
         except Exception:
             pass
         detail = f" — {err_msg}" if err_msg else f" ({err_text})"
+        retry_in = max(
+            parse_retry_headers(getattr(resp, "headers", None)),
+            retry_after_json,
+            parse_retry_seconds(err_msg or err_text),
+        )
 
         if resp.status_code in (401, 403):
             raise ProviderUnavailable(
                 f"{context}: HTTP {resp.status_code}{detail}. Check the API key and permissions for this provider."
             )
+        if resp.status_code == 402 or "insufficient" in detail.lower() or "credit" in detail.lower():
+            self._set_cooldown(max(retry_in, 60.0))
+            raise ProviderUnavailable(
+                f"{context}: HTTP {resp.status_code} (Insufficient Credits / Quota){detail}."
+            )
         if resp.status_code == 404:
             raise ProviderUnavailable(
-                f"{context}: HTTP 404{detail}. Model '{self._model}' or endpoint not found on {self.base_url}."
+                f"{context}: HTTP 404{detail}. Model '{curr_model}' or endpoint not found on {self.base_url}."
             )
         if resp.status_code == 429:
+            self._set_cooldown(retry_in if retry_in > 0 else 15.0)
             raise ProviderUnavailable(
                 f"{context}: HTTP 429 (Rate Limit / Quota Exceeded){detail}."
             )
         if resp.status_code in (502, 503, 504):
+            self._set_cooldown(15.0)
             raise ProviderUnavailable(
                 f"{context}: HTTP {resp.status_code} (Gateway / Upstream Service Unavailable){detail}."
             )
         raise ProviderUnavailable(f"{context}: HTTP {resp.status_code}{detail}")
 
-    def _record_success(self, body: dict[str, Any], started: float) -> None:
+    def _record_success(
+        self,
+        body: dict[str, Any],
+        started: float,
+        model: Optional[str] = None,
+        fallback_reason: Optional[str] = None,
+    ) -> None:
+        curr_model = model or self._model
         self.last_usage = body.get("usage") or {}
         self.last_latency_ms = int((time.perf_counter() - started) * 1000)
-        self.last_provider = self.name()
-        self.last_model = self._model
+        tag = self.provider_name or "deepai"
+        self.last_provider = f"{tag}:{curr_model}" if curr_model else tag
+        self.last_model = curr_model
         self.last_status = 200
-        self.fallback_reason = None
+        self.fallback_reason = fallback_reason
 
     def _log_fail(
-        self, dur_ms: int, http_status: Optional[int], usage: dict, fallback_reason: Optional[str]
+        self, dur_ms: int, http_status: Optional[int], usage: dict, fallback_reason: Optional[str], model: Optional[str] = None
     ) -> None:
         try:
             log_provider_call(
                 provider=self.name(),
-                model=self._model,
+                model=model or self._model,
                 request_duration_ms=dur_ms,
                 token_usage=usage,
                 http_status=http_status,

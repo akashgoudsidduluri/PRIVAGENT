@@ -23,6 +23,18 @@ DEEPAI_GATEWAY_BASE_URL = os.getenv("DEEPAI_GATEWAY_BASE_URL", "http://127.0.0.1
 DEEPAI_GATEWAY_KEY = os.getenv("DEEPAI_GATEWAY_KEY", "").strip()
 DEEPAI_GATEWAY_MODEL = os.getenv("DEEPAI_GATEWAY_MODEL", "deepseek-v4.1-flash").strip()
 
+# Optional OpenAI-compatible fallback provider (e.g. 100milionseek.top).
+# Non-secret configuration lives in backend/.env; the Bearer API key lives
+# in the encrypted secret store (CUSTOM_FALLBACK_API_KEY).
+CUSTOM_FALLBACK_NAME = os.getenv("CUSTOM_FALLBACK_NAME", "100milionseek").strip() or "100milionseek"
+CUSTOM_FALLBACK_BASE_URL = os.getenv("CUSTOM_FALLBACK_BASE_URL", "").strip()
+CUSTOM_FALLBACK_API_KEY = os.getenv("CUSTOM_FALLBACK_API_KEY", "").strip()
+CUSTOM_FALLBACK_MODEL = os.getenv("CUSTOM_FALLBACK_MODEL", "").strip()
+CUSTOM_FALLBACK_ALT_MODEL = os.getenv("CUSTOM_FALLBACK_ALT_MODEL", "").strip()
+CUSTOM_FALLBACK_TIMEOUT_S = float(os.getenv("CUSTOM_FALLBACK_TIMEOUT_S", "45"))
+CUSTOM_FALLBACK_RPM = int(os.getenv("CUSTOM_FALLBACK_RPM", "5"))
+CUSTOM_FALLBACK_MAX_CONCURRENT = int(os.getenv("CUSTOM_FALLBACK_MAX_CONCURRENT", "5"))
+
 # Task 2: LLM keys that were migrated out of backend/.env into the encrypted
 # secret store are restored here (the environment still wins). Best effort
 # only — a missing/corrupt store leaves the env value in place — and skipped
@@ -40,6 +52,7 @@ try:
             "GROQ_API_KEY": "GROQ_API_KEY",
             "ANTSEED_API_KEY_ENV": "ANTSEED_API_KEY",
             "DEEPAI_GATEWAY_KEY": "DEEPAI_GATEWAY_KEY",
+            "CUSTOM_FALLBACK_API_KEY": "CUSTOM_FALLBACK_API_KEY",
         }
         for _var, _env_key in _llm_key_vars.items():
             if not globals().get(_var):
@@ -77,6 +90,7 @@ MEMORY_RECALL_MAX_CHARS = int(os.getenv("PRIVAGENT_MEMORY_RECALL_MAX_CHARS", "80
 SCHEDULER_TICK_S = float(os.getenv("PRIVAGENT_SCHEDULER_TICK_S", "30"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 TASK_TIMEOUT_S = float(os.getenv("TASK_TIMEOUT_S", "360"))
+PLANNER_TIMEOUT_S = float(os.getenv("PRIVAGENT_PLANNER_TIMEOUT_S", os.getenv("PLANNER_TIMEOUT_S", "60")))
 
 # RC-1.5 / RC-LIVE-06: mock-provider banner. With no LLM key the whole
 # product runs on the canned mock provider; the UI must say so loudly

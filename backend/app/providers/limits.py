@@ -130,6 +130,11 @@ def quota_scope(text: str) -> str:
 
 import logging
 provider_logger = logging.getLogger("privagent.providers")
+if not provider_logger.handlers:
+    _prov_handler = logging.StreamHandler()
+    _prov_handler.setLevel(logging.INFO)
+    provider_logger.addHandler(_prov_handler)
+provider_logger.setLevel(logging.INFO)
 
 
 def log_provider_call(

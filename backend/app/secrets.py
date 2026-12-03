@@ -436,6 +436,7 @@ ENV_TO_STORE_KEY.update({
     "GROQ_API_KEY": "llm:groq_api_key",
     "ANTSEED_API_KEY": "llm:antseed_api_key",
     "DEEPAI_GATEWAY_KEY": "llm:deepai_gateway_key",
+    "CUSTOM_FALLBACK_API_KEY": "llm:custom_fallback_api_key",
     "PRIVAGENT_LOCAL_TOKEN": "local_auth_token",
 })
 
