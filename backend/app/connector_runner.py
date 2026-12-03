@@ -249,7 +249,10 @@ async def _run_mailcal_operation(connector: Any, route: ConnectorRoute, instruct
     def _human_date(iso: str) -> str:
         try:
             from datetime import datetime as _dt
-            return _dt.strptime(str(iso)[:10], "%Y-%m-%d").strftime("%-d %b %Y")
+            # No percent-dash-d: it is a Linux-only strftime directive and raises
+            # "Invalid format string" on Windows. Day number by hand.
+            _d = _dt.strptime(str(iso)[:10], "%Y-%m-%d")
+            return f"{_d.day} {_d:%b %Y}"
         except Exception:
             return str(iso)
 

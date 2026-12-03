@@ -228,9 +228,15 @@ def test_semantic_agreement_logs_no_override(caplog):
 def test_semantic_overrides_deterministic_cascade_logs_override(caplog):
     # >= 2 families fire (search + schedule); the cascade would pick
     # simple_search, the model picks monitor_product.
+    # NOTE (SEE fix 2026-12-04): the original prompt here carried a
+    # product price + recurring cadence ("check the price of iPhone 17
+    # ... every hour"), which the recurring-cadence monitor rule now
+    # resolves deterministically to monitor_product — there is nothing
+    # left to override. The override path is exercised with the same
+    # shape minus the price noun, so monitor does not fire.
     with caplog.at_level(logging.INFO, logger="app.objective"):
         obj = build_objective(
-            "check the price of iPhone 17 on amazon every hour and remind me if it drops",
+            "check iPhone 17 on amazon every hour and remind me if it drops",
             context={"task_id": "b-9"},
             semantic_classifier=make_semantic_classifier(
                 task_id="b-9",

@@ -859,7 +859,7 @@ def _strip_schedule_clause(text: str) -> str:
             re.IGNORECASE,
         ),
         re.compile(
-            r"\b(?:daily|every\s+day|everyday|every\s+morning|each\s+morning)\b"
+            r"\b(?:daily|every\s+day|everyday|every\s+(?:morning|afternoon|evening|night)|each\s+(?:morning|afternoon|evening|night))\b"
             r"(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?",
             re.IGNORECASE,
         ),
@@ -1082,7 +1082,17 @@ _SCHEDULE_VERB_RE = re.compile(
 _SCHEDULE_CADENCE_RE = re.compile(
     r"\b(?:every\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty)\s*)?"
     r"(?:minutes?|mins?|hours?|hrs?|days?)|daily|every\s+day|everyday|"
+    r"every\s+(?:morning|afternoon|evening|night)|each\s+(?:morning|afternoon|evening|night)|"
     r"tomorrow|in\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)\b",
+    re.IGNORECASE,
+)
+# Recurring cadence only (no "tomorrow"/"in N minutes" one-offs):
+# a product price ask carrying one of these is a watch, not a
+# one-off read. "check the Onida AC price every morning at 9" is a
+# daily price watch; "check the price of X tomorrow" is not.
+_RECURRING_CADENCE_RE = re.compile(
+    r"\b(?:every\s+(?:\d+\s*)?(?:minutes?|mins?|hours?|hrs?|days?)|daily|every\s+day|everyday|"
+    r"every\s+(?:morning|afternoon|evening|night)|each\s+(?:morning|afternoon|evening|night))\b",
     re.IGNORECASE,
 )
 _SCHEDULE_CONTROL_RE = re.compile(
@@ -1281,6 +1291,13 @@ def _monitor_intent(
         and condition.get("kind") == "absolute_price"
         and notify
     ):
+        return "monitor_product"
+    # A recurring cadence on a price/product ask is a watch, not a
+    # one-off read: "check the Onida AC price every morning at 9" is
+    # a daily price watch. Without this branch it fell to
+    # price_check (the cadence guard in _price_check_fires only
+    # excludes it from the one-off path; it never minted a watch).
+    if product and has_price and _RECURRING_CADENCE_RE.search(t):
         return "monitor_product"
     return None
 
@@ -1997,6 +2014,14 @@ def _build_deterministic(
     # "tell me when X drops below ₹Y", "ping me if X … for less
     # than ₹Y". This mirrors the percent_discount branch above and
     # the matching rule in _monitor_intent (the gate); the two must
+    # not drift apart.
+    if product and condition is not None and condition.get("kind") == "absolute_price" and notify:
+        return _monitor_objective("monitor_product")
+    # A recurring cadence on a price/product ask is a watch, not a
+    # one-off read — mirrors the matching rule in _monitor_intent
+    # (the gate); the two must not drift apart.
+    if product and has_price and _RECURRING_CADENCE_RE.search(t):
+        return _monitor_objective("monitor_product")    # the matching rule in _monitor_intent (the gate); the two must
     # stay in sync or the DETERMINISTIC_MISMATCH tripwire fires.
     if product and condition is not None and condition.get("kind") == "absolute_price" and notify:
         return _monitor_objective("monitor_product")

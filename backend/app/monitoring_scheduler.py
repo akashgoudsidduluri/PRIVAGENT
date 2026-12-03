@@ -21,18 +21,33 @@ logger = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
+def _hour_12(dt: datetime) -> int:
+    """12-hour clock hour without padding — portable across platforms.
+
+    The no-pad-hour directive (percent, dash, capital I) is a
+    Linux/glibc extension: on Windows it raises ``ValueError:
+    Invalid format string``, which crashed every monitoring/alert
+    render on a Windows laptop (the user-visible "Invalid format
+    string" failure, 0 steps executed). Build the hour by hand
+    instead of asking strftime for it.
+    """
+    return dt.hour % 12 or 12
+
+
 def format_ist(ts: float | None) -> str | None:
     """Epoch seconds -> 'Fri 27 Nov 2026, 2:30 PM IST' (None stays None)."""
     if ts is None:
         return None
-    return datetime.fromtimestamp(float(ts), IST).strftime("%a %d %b %Y, %-I:%M %p IST")
+    dt = datetime.fromtimestamp(float(ts), IST)
+    return f"{dt:%a %d %b %Y}, {_hour_12(dt)}:{dt:%M %p} IST"
 
 
 def format_ist_short(ts: float | None) -> str | None:
     """Epoch seconds -> '27 Nov 2026, 2:30 PM IST' (None stays None)."""
     if ts is None:
         return None
-    return datetime.fromtimestamp(float(ts), IST).strftime("%d %b %Y, %-I:%M %p IST")
+    dt = datetime.fromtimestamp(float(ts), IST)
+    return f"{dt:%d %b %Y}, {_hour_12(dt)}:{dt:%M %p} IST"
 
 
 # Stream C: additive schema for the notification outbox + job outcomes
