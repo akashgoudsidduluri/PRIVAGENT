@@ -2203,6 +2203,20 @@ _SCHEDULE_DAILY_RE = re.compile(
     r"\bdaily\b.{0,20}\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
     re.IGNORECASE,
 )
+# Day-part cadence: "every morning at 9", "each evening at 7",
+# "every night at 10 pm", "every afternoon". The earlier patterns
+# only recognised "daily" or "every <n> <unit>", so a day-part
+# recurring ask fell through to a one-off browser/search turn
+# instead of creating a scheduled job. Defaults (IST): morning 09:00,
+# afternoon 15:00, evening 18:00, night 21:00. A bare hour with no
+# am/pm is read in the day part's half of the day.
+_DAYPART_DEFAULT_HOUR = {"morning": 9, "afternoon": 15, "evening": 18, "night": 21}
+_SCHEDULE_DAYPART_RE = re.compile(
+    r"\b(?:every|each)\s+(morning|afternoon|evening|night)\b"
+    r"(?:\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?"
+    r"(?:\s+IST)?\b",
+    re.IGNORECASE,
+)
 _SCHEDULE_ONCE_RE = re.compile(
     r"\bin\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\b", re.IGNORECASE
 )
@@ -2266,6 +2280,29 @@ def detect_schedule_intent(text: str) -> Optional[dict[str, Any]]:
             "instruction": instruction or raw,
             "schedule": {"kind": "every", "interval_minutes": minutes,
                          "in_minutes": None, "time_ist": None},
+        }
+    m = _SCHEDULE_DAYPART_RE.search(raw)
+    if m:
+        part = m.group(1).lower()
+        ampm = m.group(4)
+        if m.group(2):
+            hour = int(m.group(2))
+            minute = int(m.group(3) or 0)
+            if ampm is None and part in ("afternoon", "evening", "night") and hour < 12:
+                hour += 12  # "every evening at 7" is 19:00, not 07:00
+        else:
+            hour, minute = _DAYPART_DEFAULT_HOUR[part], 0
+        hour, minute = _to_ist_hhmm(hour, minute, ampm)
+        uh, um = _ist_to_utc_hhmm(hour, minute)
+        instruction = _SCHEDULE_DAYPART_RE.sub("", raw).strip(" ,.")
+        if len(instruction.split()) < 2:
+            return None
+        return {
+            "intent": "create_schedule",
+            "instruction": instruction or raw,
+            "schedule": {"kind": "daily", "time_ist": f"{hour:02d}:{minute:02d}",
+                         "time_utc": f"{uh:02d}:{um:02d}",
+                         "in_minutes": None, "interval_minutes": None},
         }
     m = _SCHEDULE_DAILY_RE.search(raw)
     if m:

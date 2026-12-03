@@ -112,18 +112,18 @@ def test_price_check_objective_never_claims_watch_turns(text, expected):
 
 def test_cadence_price_ask_is_not_one_off_but_still_becomes_a_watch():
     """A cadence phrase ("check the price ... every 10 minutes") must
-    never be a one-off price_check — but it DOES become a watch: the
-    objective labels it simple_search (pre-existing: the monitor
-    cascade needs a monitor verb, the schedule cascade excludes
-    price objects), and the legacy monitoring directive routes the
-    turn to the watch handler. Assert the verified end-to-end shape,
-    not the ideal label."""
+    never be a one-off price_check — it becomes a watch. (SEE fix
+    2026-12-04: the recurring-cadence monitor rule now labels it
+    monitor_product deterministically, instead of the old
+    simple_search label that relied on the legacy monitoring
+    directive to re-route it to the watch handler.)
+    """
     from app.continuous_monitoring_companion import is_continuous_monitoring_directive
     from app.objective import build_objective
 
     assert build_objective(
         "check the price of iPhone 17 every 10 minutes"
-    ).primary_intent == "simple_search"
+    ).primary_intent == "monitor_product"
     assert is_continuous_monitoring_directive(
         "check the price of iPhone 17 every 10 minutes"
     ) is True
