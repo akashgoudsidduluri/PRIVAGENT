@@ -222,6 +222,10 @@ def _save_checkpoint_defensive(
         # saved copy only — the live working_memory keeps it, because
         # the planner still needs it on later steps.
         savable_memory = {k: v for k, v in working_memory.items() if k != "attachment"}
+        # Latency: the checkpoint runs after every step, and a fresh
+        # connection pays a 25-120 ms first-commit WAL fsync per write
+        # on this VM (measured 2026-12-03). Reuse the thread's cached
+        # handle so that cost is paid once per thread, not per step.
         db.save_task_checkpoint(
             task_id=task_id,
             conversation_id=conversation_id or "default",
@@ -230,6 +234,7 @@ def _save_checkpoint_defensive(
             last_url=raw_url or "",
             history=history,
             working_memory=savable_memory,
+            conn=db.cached_connection(),
         )
     except Exception:
         pass

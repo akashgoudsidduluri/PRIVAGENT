@@ -23,6 +23,10 @@ class EmailItem(BaseModel):
     subject: str = ""
     snippet: str = ""
     body_text: str = ""
+    # Stream C: True when body_text was truncated to MAX_BODY_CHARS at
+    # parse time (Gmail/Outlook). The raw body is never persisted; this
+    # flag only records that the in-memory body is incomplete.
+    body_truncated: bool = False
     received_at: float = Field(default_factory=time.time)
     is_unread: bool = True
     is_replied: bool = False
@@ -39,6 +43,14 @@ class EmailClassificationResult(BaseModel):
     deadline: Optional[str] = None
     required_action: Optional[str] = None
     recommended_action: str = "Review email"
+    # M5: True when the LLM was attempted and produced no usable
+    # classification (non-JSON reply even after the JSON-only retry,
+    # empty reply, provider failure), so the verdict came from the
+    # deterministic fallback and is capped at uncertain. Persisted on
+    # the email_classifications row (db.save_email_classification)
+    # so the tick — and the cleanup executor — can tell a degraded
+    # verdict from a confident one without re-reading the reasoning.
+    classifier_degraded: bool = False
 
 
 class CleanupPolicy(BaseModel):

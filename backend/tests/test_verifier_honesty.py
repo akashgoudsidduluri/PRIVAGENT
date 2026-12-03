@@ -305,6 +305,25 @@ def test_verifier_does_not_flag_companion_instruction_as_research():
     )
     assert res.state == "completed"
     assert "Research incomplete" not in res.message
-    # Real research is still RESEARCH.
-    assert classify_instruction_type("Find the price of the MX Master 3S on Flipkart.") == "RESEARCH"
+    # Stream D: a one-off price ask is now a price_check, not research
+    # (completion_verifier carve-out mirrors the agent loop's
+    # objective routing) — "Find the price of X" is answered by the
+    # deterministic price read, so Rule 6 must not demand research
+    # sources from it. The old assertion pinning it as RESEARCH
+    # predates Stream B's price_check and is superseded.
+    assert classify_instruction_type("Find the price of the MX Master 3S on Flipkart.") == "CONVERSATIONAL"
+    res_price = verify_task_completion(
+        instruction="Find the price of the MX Master 3S on Flipkart.",
+        candidate_state="completed",
+        message="MX Master 3S is ₹7,995 on Flipkart.",
+        observation=None,
+        working_memory={},
+    )
+    assert res_price.state == "completed"
+    assert "Research incomplete" not in res_price.message
+    # Real research is still RESEARCH: a multi-source ask with a
+    # deliverable is not a one-off price read.
+    assert classify_instruction_type(
+        "Find the best wireless mouse under 8000 and write a detailed report with sources."
+    ) == "RESEARCH"
     assert classify_instruction_type("Create a calendar event tomorrow at 10am for SIH review.") == "CONVERSATIONAL"

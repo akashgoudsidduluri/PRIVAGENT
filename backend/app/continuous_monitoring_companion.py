@@ -10,6 +10,7 @@ is only the address of the workspace web UI, never the monitoring channel.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -475,7 +476,7 @@ async def _handle_schedule_instruction(instruction: str, chat_id: Optional[str],
         )
     try:
         sched_str, desc = _schedule_to_create_job_args(intent)
-        job = create_job(task_text, sched_str, db_path=db_path)
+        job = create_job(task_text, sched_str, conversation_id=chat_id, db_path=db_path)
     except ValueError as exc:
         return f"I couldn't create that schedule: {exc}"
     next_run = format_ist_short(job.get("next_run_at"))
@@ -618,6 +619,72 @@ def _apply_watch_action(action: str, row: Any, db_path: Optional[str]) -> str:
     mission_id = row["id"]
     title = row["title"]
     current = str(row["status"] or "")
+    # Email-mirror rows (condition_type == "email_intelligence") are
+    # NOT standalone watches: the real mission lives in
+    # email_monitoring_missions, and db.update_email_mission syncs
+    # both rows. Updating the mirror alone diverges them — live
+    # 2026-12-03: "resume" resumed the mirror while the email mission
+    # stayed paused, and the chat claimed success while no email tick
+    # could ever fire. Route pause/resume through the email mission;
+    # cancel only pauses it (email "stop" semantics — deletion lives
+    # in the Email Intelligence dashboard, never behind a pronoun).
+    try:
+        _cond = row["condition_type"]
+    except Exception:
+        _cond = None
+    if _cond == "email_intelligence":
+        _email = db.get_email_mission(mission_id, db_path=db_path)
+        if _email is None:
+            return (
+                f"I couldn't find the email monitoring task for **{title}** any more — "
+                "it may have been deleted already."
+            )
+        if action in ("cancel", "delete", "stop"):
+            db.update_email_mission(mission_id, {"status": "paused"}, db_path=db_path)
+            _after = db.get_email_mission(mission_id, db_path=db_path) or {}
+            if _after.get("status") != "paused":
+                return (
+                    f"I tried to pause the email monitoring task **{title}**, but it is still "
+                    "active — nothing changed."
+                )
+            # B10/M4 (2026-12-03, Stream C spec): cancel on an email
+            # mission only PAUSES it — the mission still exists and
+            # deletion lives in the Email Intelligence dashboard, never
+            # behind a pronoun. The reply says "Stopped" (email "stop"
+            # semantics: nothing further will be scanned) and says
+            # plainly that it is paused, not deleted, so the user can
+            # resume it or delete it from the dashboard.
+            return (
+                f"Stopped the email monitoring task **{title}** — nothing further "
+                "will be scanned. It is paused, not deleted: say 'resume' to start it "
+                "again, or delete it from the Email Intelligence dashboard to remove "
+                "it entirely."
+            )
+        if action == "pause":
+            if str(_email.get("status") or "") == "paused":
+                return f"The email monitoring task **{title}** is already paused."
+            db.update_email_mission(mission_id, {"status": "paused"}, db_path=db_path)
+            _after = db.get_email_mission(mission_id, db_path=db_path) or {}
+            if _after.get("status") != "paused":
+                return (
+                    f"I tried to pause the email monitoring task **{title}**, but it is still "
+                    "active — nothing changed."
+                )
+            return f"Paused the email monitoring task **{title}**. Say 'resume' to start it again."
+        # Resume (any other verb reaching here is treated as resume,
+        # matching the caller's verb set: pause/resume/cancel/delete/stop).
+        if str(_email.get("status") or "") == "active":
+            return f"The email monitoring task **{title}** is already active."
+        db.update_email_mission(
+            mission_id, {"status": "active", "next_run_at": time.time()}, db_path=db_path
+        )
+        _after = db.get_email_mission(mission_id, db_path=db_path) or {}
+        if _after.get("status") != "active":
+            return (
+                f"I tried to resume the email monitoring task **{title}**, but it is still "
+                "paused — nothing changed."
+            )
+        return f"Resumed the email monitoring task **{title}** — the next check runs now."
     if action in ("cancel", "delete", "stop"):
         with db.get_connection(db_path) as conn:
             conn.execute("DELETE FROM monitoring_events WHERE mission_id=?", (mission_id,))
@@ -826,13 +893,26 @@ def _handle_watch_list(instruction: str, chat_id: Optional[str],
     # paused.
     db.init_db(db_path)
     with db.get_connection(db_path) as conn:
+        # B10/M4: email-mission mirrors are NOT product watches —
+        # filter them at the query so "Email Intelligence (…)" never
+        # surfaces as a product watch.
         rows = conn.execute(
-            "SELECT * FROM monitoring_missions ORDER BY created_at ASC"
+            "SELECT * FROM monitoring_missions "
+            "WHERE condition_type IS NULL OR condition_type != 'email_intelligence' "
+            "ORDER BY created_at ASC"
         ).fetchall()
+        mirror_count = conn.execute(
+            "SELECT COUNT(*) FROM monitoring_missions WHERE condition_type = 'email_intelligence'"
+        ).fetchone()[0]
     if not rows:
         return (
             "No watches are set up yet — nothing is being monitored right now. "
             "Tell me a product to watch and I'll set one up."
+            + (
+                "\n\n(Your email monitoring task isn't listed here — "
+                "see the Email Intelligence dashboard for it.)"
+                if mirror_count else ""
+            )
         )
     lines = ["### 👀 Your watches (all chats, including paused)\n"]
     for row in rows:
@@ -847,6 +927,11 @@ def _handle_watch_list(instruction: str, chat_id: Optional[str],
         label = title.removeprefix("Price Watch: ").removeprefix("New listings: ")
         lines.append(
             f"• `{row['id']}` — **{label}** — {row['status']} — {cadence} — {row['target_url'] or ''}"
+        )
+    if mirror_count:
+        lines.append(
+            "\n(Your email monitoring task isn't listed here — "
+            "see the Email Intelligence dashboard for it.)"
         )
     return "\n".join(lines)
 
@@ -924,8 +1009,12 @@ def _handle_watch_summary(instruction: str, chat_id: Optional[str],
         return None
     db.init_db(db_path)
     with db.get_connection(db_path) as conn:
+        # B10/M4: email-mission mirrors are not product watches —
+        # same filter as _handle_watch_list.
         rows = conn.execute(
-            "SELECT * FROM monitoring_missions ORDER BY created_at DESC"
+            "SELECT * FROM monitoring_missions "
+            "WHERE condition_type IS NULL OR condition_type != 'email_intelligence' "
+            "ORDER BY created_at DESC"
         ).fetchall()
     # Working context (this chat, synced from the same table): any
     # watch it carries that the DB read missed is still shown — the
@@ -935,6 +1024,11 @@ def _handle_watch_summary(instruction: str, chat_id: Optional[str],
         ctx = load_working_context(chat_id or "")
         for w in (ctx.active_watches or []):
             label = (w.get("label") or w.get("title") or "").strip()
+            # B10/M4: the working-context watch list still syncs email
+            # mirrors (see sync_watches_from_db) — never surface one
+            # as a product watch here either.
+            if label.startswith("Email Intelligence"):
+                continue
             if label:
                 wc_labels.append(label)
     except Exception:
@@ -1074,9 +1168,13 @@ def _handle_stock_follow_up(instruction: str, chat_id: Optional[str],
     if row is None:
         db.init_db(db_path)
         with db.get_connection(db_path) as conn:
+            # B10/M4: email-mission mirrors are not product watches —
+            # never resolve one as the single watch to attach a stock
+            # alert to.
             rows = conn.execute(
                 """SELECT * FROM monitoring_missions
                    WHERE conversation_id = ? AND status IN ('active', 'paused')
+                   AND (condition_type IS NULL OR condition_type != 'email_intelligence')
                    ORDER BY created_at DESC""",
                 (chat_id or "default",),
             ).fetchall()
@@ -1097,6 +1195,17 @@ def _handle_stock_follow_up(instruction: str, chat_id: Optional[str],
             "tell me which product to watch first and I'll set it up with the stock alert included."
         )
     title = (row["title"] or "").removeprefix("Price Watch: ")
+    # B10/M4: an email-mission mirror has no product condition to
+    # attach a stock alert to — writing condition_params to the mirror
+    # would diverge it from the email mission. (The single-watch
+    # fallback above already filters mirrors; this guards a mirror
+    # resolved by product name through a stale working context.)
+    if (row["condition_type"] or "") == "email_intelligence":
+        return (
+            "That one is your email monitoring task, not a product watch — "
+            "there is no product to add an out-of-stock alert to. "
+            "Change it from the Email Intelligence dashboard."
+        )
     try:
         params = json.loads(row["condition_params"] or "{}")
     except Exception:
@@ -1163,6 +1272,40 @@ def _handle_relative_interval(instruction: str, chat_id: Optional[str],
     watch = result["watch"]
     current = int(watch.get("interval_seconds") or 300)
     new_interval = max(60, min(604800, int(round(current * factor))))
+    # B10/M4: when the resolved watch is an email-mission mirror, the
+    # interval lives on the email mission — route the write through
+    # db.update_email_mission (which syncs the mirror's
+    # interval_seconds/next_run_at) instead of writing the mirror row
+    # directly and diverging the two.
+    _is_email_mirror = False
+    try:
+        with db.get_connection(db_path) as conn:
+            _mirror_row = conn.execute(
+                "SELECT condition_type FROM monitoring_missions WHERE id=?",
+                (watch["watch_id"],),
+            ).fetchone()
+        _is_email_mirror = bool(
+            _mirror_row is not None
+            and (_mirror_row["condition_type"] or "") == "email_intelligence"
+        )
+    except Exception:
+        _is_email_mirror = False
+    if _is_email_mirror:
+        _after = db.update_email_mission(
+            watch["watch_id"],
+            {"frequency_seconds": new_interval, "next_run_at": time.time()},
+            db_path=db_path,
+        ) or {}
+        if int(_after.get("frequency_seconds") or 0) != new_interval:
+            return (
+                f"I tried to change the email monitoring task for "
+                f"**{watch.get('label') or watch.get('title')}**, "
+                "but the interval did not update — nothing changed."
+            )
+        return (
+            f"Updated the email monitoring task for **{watch.get('label') or watch.get('title')}** — "
+            f"it was checking {_describe_interval(current)}, now checking {_describe_interval(new_interval)}."
+        )
     with db.get_connection(db_path) as conn:
         conn.execute(
             "UPDATE monitoring_missions SET interval_seconds=?, next_run_at=? WHERE id=?",
@@ -2391,6 +2534,25 @@ def _create_new_listings_watch(
             f"I can't watch {listing_url} — {gate_reason} "
             f"Give me a public page URL (http or https) and I'll set up the watch."
         )
+    # Stream D: a watch is an egress to the listing domain (HTTP check
+    # or browser), so the browser allow-list gates watch creation the
+    # same way it gates navigation. Without this, a watch for a domain
+    # outside PRIVAGENT_ALLOWED_DOMAINS was created and then could never
+    # be checked by the browser path. An empty list means "not
+    # configured" (allowlist.url_allowed semantics) — no change for
+    # operators without an allow-list.
+    from urllib.parse import urlsplit as _urlsplit
+
+    from . import config as _config
+    from .allowlist import url_allowed
+
+    if not url_allowed(listing_url, getattr(_config, "ALLOWED_DOMAINS", [])):
+        host = _urlsplit(listing_url).hostname or listing_url
+        return (
+            f"I can't watch {listing_url} — {host} is not on the domain allow-list "
+            f"(PRIVAGENT_ALLOWED_DOMAINS). Add {host} to the allow-list and ask again, "
+            f"or give me a search page on an allowed domain."
+        )
     mission_id = str(uuid.uuid4())
     now = time.time()
     with db.get_connection(db_path) as conn:
@@ -2704,6 +2866,36 @@ def _apply_relative_interval_update(objective: dict, instruction: str,
     old_interval = row.get("interval_seconds") or 300
     old_cadence = ("daily" if row.get("trigger_type") == "cron"
                    else _describe_interval(old_interval))
+    # B10/M4: when the resolved watch is an email-mission mirror, the
+    # interval lives on the email mission — route the write through
+    # db.update_email_mission (which syncs the mirror's
+    # interval_seconds/next_run_at) instead of writing the mirror row
+    # directly and diverging the two. (A cron conversion never
+    # applies: email mirrors are interval-based by construction.)
+    if (row.get("condition_type") or "") == "email_intelligence":
+        try:
+            new_interval = _relative_interval_seconds(factor, old_interval)
+        except ValueError:
+            return (f"I can't apply that relative change ({factor!r}) — say the new "
+                    "interval directly, e.g. 'check every 30 minutes'. No watch was changed.")
+        now = time.time()
+        _after = db.update_email_mission(
+            mission_id,
+            {"frequency_seconds": new_interval, "next_run_at": now},
+            db_path=db_path,
+        ) or {}
+        if int(_after.get("frequency_seconds") or 0) != new_interval:
+            return ("The email monitoring change did not persist — the stored interval is "
+                    "unchanged. No watch was changed; try again or check the dashboard.")
+        hub.spawn(hub.broadcast_control_state())
+        from .monitoring_scheduler import format_ist_short
+
+        return (
+            f"Updated the email monitoring task for **{title}** — it was checking {old_cadence}, "
+            f"now checking {_describe_interval(new_interval)}.\n\n"
+            f"• **Watch ID:** `{mission_id}`\n"
+            f"• **Next check:** {format_ist_short(now) or '—'}\n"
+        )
     try:
         new_interval = _relative_interval_seconds(factor, old_interval)
     except ValueError:
@@ -2836,6 +3028,47 @@ def _apply_absolute_update(objective: dict, instruction: str,
                     f"your watches here are listed on the dashboard. No watch was changed.")
     mission_id = row["id"]
     title = row.get("title") or mission_id
+    # B10/M4: an email-mission mirror has no price/discount condition
+    # to update — only its check cadence lives on the email mission.
+    # Route interval changes through update_email_mission (which syncs
+    # the mirror); refuse price/percent changes plainly instead of
+    # writing condition_type/condition_params to the mirror row.
+    if (row.get("condition_type") or "") == "email_intelligence":
+        if percent is not None or below is not None:
+            return (
+                "That one is your email monitoring task, not a product watch — "
+                "it has no price or discount threshold to change. "
+                "To change how often it checks, say how often it should check."
+            )
+        if interval is None:
+            return (
+                "What should I change on the email monitoring task for "
+                f"**{title}** — how often it checks? Tell me the new interval "
+                "and I'll update it. No watch was changed."
+            )
+        _old_interval = row.get("interval_seconds") or 300
+        _new_interval = max(60, min(604800, int(interval)))
+        if _new_interval == _old_interval:
+            return (
+                f"That email monitoring task is already running — **{title}** "
+                f"is being checked {_describe_interval(_new_interval)}."
+            )
+        _now = time.time()
+        _after = db.update_email_mission(
+            mission_id,
+            {"frequency_seconds": _new_interval, "next_run_at": _now},
+            db_path=db_path,
+        ) or {}
+        if int(_after.get("frequency_seconds") or 0) != _new_interval:
+            return (
+                "The email monitoring change did not persist — the stored interval is "
+                "unchanged. No watch was changed; try again or check the dashboard."
+            )
+        hub.spawn(hub.broadcast_control_state())
+        return (
+            f"Updated the email monitoring task for **{title}** — it was checking "
+            f"{_describe_interval(_old_interval)}, now checking {_describe_interval(_new_interval)}."
+        )
     try:
         params = json.loads(row.get("condition_params") or "{}")
         if not isinstance(params, dict):
@@ -2934,6 +3167,143 @@ def _apply_absolute_update(objective: dict, instruction: str,
         f"• **Manage:** say `pause watch {mission_id[:8]}`, `resume watch {mission_id[:8]}`, "
         f"or `cancel watch {mission_id[:8]}`, or use the card below."
     ) + f"\n\n<!-- privagent-watch: {mission_id} -->"
+
+
+def _format_amount(price: float, currency: str | None) -> str:
+    """₹5,499 for INR, $12.50 for USD, else 'EUR 12.50'."""
+    symbol = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£"}.get(
+        (currency or "").upper()
+    )
+    if symbol:
+        return f"{symbol}{price:g}"
+    return f"{(currency or '').upper()} {price:g}".strip()
+
+
+def _is_search_url(url: str) -> bool:
+    """True when ``url`` is a store SEARCH page, not a product page.
+
+    A search page's price is a banner / first-result price, never
+    the product's — it must never be read as a product price, in a
+    one-off check or as a watch baseline.
+    """
+    lowered = (url or "").lower()
+    return "/search?" in lowered or "search?q=" in lowered
+
+
+def _format_price_answer(res: dict[str, Any], product_title: str | None) -> str:
+    """In-chat answer for a one-off price read (Stream B).
+
+    ``res`` is :func:`app.monitor_check.read_price_once` output.
+    A price is reported only from a validated structured field; when
+    there is none the answer is an honest "Price unavailable on
+    <site> — <reason>", never a guess and never a bare link standing
+    in for a price.
+    """
+    site = res.get("site") or "the store"
+    name = res.get("product_name") or product_title or "the product"
+    url = res.get("url") or ""
+    link = f"[{name} ↗]({url})" if url else name
+    if res.get("ok") and res.get("price") is not None:
+        amount = _format_amount(float(res["price"]), res.get("currency"))
+        source = res.get("source")
+        src_note = f" (read from the page's {source})" if source else ""
+        if res.get("rendered"):
+            src_note += " — read in the browser from the rendered page"
+        return (
+            f"The price of **{name}** is **{amount}**{src_note} on {site}.\n\n"
+            f"• **Product:** {link}\n"
+            f"• **Site:** {site}\n\n"
+            f"This was a one-off check — no watch was created."
+        )
+    reason = res.get("reason") or "the price could not be read"
+    return (
+        f"Price unavailable on {site} — {reason}.\n\n"
+        f"• **Product:** {link}\n\n"
+        f"No price was guessed, and no watch was created."
+    )
+
+
+def _immediate_price_line(target_url: str, product_title: str) -> str:
+    """One immediate price read for a watch just created/updated.
+
+    Returns the "Current price ₹X — watching from here" line for the
+    creation reply, or an honest line when the price cannot be read
+    right now (the watch itself is still active either way). A
+    search-page URL is never read — its price is not the product's.
+    A single HTTP attempt with a short timeout: watch creation must
+    not wait on the watch path's retry backoff.
+    """
+    if _is_search_url(target_url):
+        return ""
+    try:
+        from .monitor_check import read_price_once
+
+        # One browser attempt only: watch creation must not wait
+        # for a second render — the scheduled ticks retry.
+        res = read_price_once(target_url, browser_attempts=1)
+    except Exception as exc:  # pragma: no cover - defensive
+        return (
+            f"• **Current price:** couldn't read it just now ({exc}) — "
+            "the watch is active and will check on schedule.\n"
+        )
+    if res.get("ok") and res.get("price") is not None:
+        amount = _format_amount(float(res["price"]), res.get("currency"))
+        return f"• **Current price:** {amount} — watching from here.\n"
+    site = res.get("site") or "the store"
+    reason = res.get("reason") or "the price could not be read"
+    return (
+        f"• **Current price:** Price unavailable on {site} — {reason} "
+        "The watch is active and will keep checking.\n"
+    )
+
+
+async def handle_price_check(
+    instruction: str,
+    chat_id: Optional[str] = None,
+    history: Optional[list[dict[str, Any]]] = None,
+    db_path: Optional[str] = None,
+    objective: Any | None = None,
+) -> str | None:
+    """Answer a one-off price ask in chat (Stream B ``price_check``).
+
+    Reads the product page once through the adaptive retrieval
+    ladder (:func:`app.monitor_check.read_price_once` →
+    :func:`app.adaptive_retrieval.retrieve_observation`: plain HTTP
+    first, headless-Chromium render on HTTP failure or when the
+    static page has no validated price field) and answers in-chat
+    with the price, product name, site and a clean link. It creates
+    NO watch, NO scheduled job and NO artifact — it never touches
+    the monitoring tables at all. When both legs fail the answer is
+    the honest "Price unavailable — <HTTP reason>; <browser reason>",
+    naming both attempts — never a schedule + link standing in for
+    a price, and never a file. A blocked page (captcha / login
+    wall / anti-bot) is reported as a refusal, not escalated past.
+
+    Returns None when no usable product-page URL is available (no
+    link in this turn or in the chat history, or only a store search
+    page — whose price is a banner, not the product's). The caller
+    then falls through to the browser task, which searches now: a
+    price ask with no link is still answerable, just not from this
+    HTTP-only handler. Returning None instead of asking for the link
+    here keeps this handler a pure read — the browser fall-through
+    is what makes "check the price of X" just work in plain chat.
+    """
+    obj = _objective_for(instruction, objective=objective)
+    obj_product = obj_target_url = None
+    if obj and obj.get("primary_intent") == "price_check":
+        obj_product = ((obj.get("entities") or {}).get("product") or "").strip() or None
+        obj_target_url = (obj.get("target_url") or "").strip() or None
+    product_title, target_url = _extract_monitored_product(
+        instruction, history=history,
+        objective_product=obj_product, objective_url=obj_target_url)
+    if not target_url or _is_search_url(target_url):
+        return None
+    from .monitor_check import read_price_once
+
+    # The read can render the page in headless Chromium (up to ~80s
+    # on a JS-heavy store page), so it runs off the event loop.
+    res = await asyncio.to_thread(read_price_once, target_url)
+    return _format_price_answer(res, product_title or None)
 
 
 async def handle_continuous_monitoring_instruction(
@@ -3363,6 +3733,20 @@ async def handle_continuous_monitoring_instruction(
     )
     mission_id = upsert["mission_id"]
     existing = upsert["previous"]
+    # Stream B: a watch creation runs one immediate check and reports
+    # the current price in the creation reply — "watching from here".
+    # Price missions only (below_price / price_drop / daily_price):
+    # a generic page watch has no price to read. The same line is
+    # reused by the existing/updated replies below, so a re-ask also
+    # shows today's price instead of only the cadence. Gated on the
+    # condition type, not on the store-domain heuristic: a price
+    # mission on a non-store URL (e.g. a fixture product page) is
+    # still a price read.
+    _immediate_line = (
+        _immediate_price_line(target_url, product_title)
+        if condition_type in {"below_price", "price_drop", "daily_price"}
+        else ""
+    )
     if upsert["outcome"] == "existing" and existing is not None:
         try:
             stored_params = json.loads(existing.get("condition_params") or "{}")
@@ -3379,10 +3763,13 @@ async def handle_continuous_monitoring_instruction(
             )
         else:
             threshold_line = ""
-        return (
+        _existing_reply = (
             f"That watch is already running — **{product_title}** is being checked "
             f"{cadence}{threshold_line}."
-        ) + f"\n\n<!-- privagent-watch: {existing['id']} -->"
+        )
+        if _immediate_line:
+            _existing_reply += f"\n{_immediate_line.rstrip()}"
+        return _existing_reply + f"\n\n<!-- privagent-watch: {existing['id']} -->"
     if upsert["outcome"] == "updated" and existing is not None:
         try:
             stored_params = json.loads(existing.get("condition_params") or "{}")
@@ -3421,10 +3808,13 @@ async def handle_continuous_monitoring_instruction(
                 )
             else:
                 threshold_line = ""
-            return (
+            _same_reply = (
                 f"That watch is already running — **{product_title}** is being checked "
                 f"{cadence}{threshold_line}."
-            ) + f"\n\n<!-- privagent-watch: {existing['id']} -->"
+            )
+            if _immediate_line:
+                _same_reply += f"\n{_immediate_line.rstrip()}"
+            return _same_reply + f"\n\n<!-- privagent-watch: {existing['id']} -->"
         old_cadence = (
             "daily"
             if existing["trigger_type"] == "cron"
@@ -3456,7 +3846,8 @@ async def handle_continuous_monitoring_instruction(
 
         return (
             f"Updated the watch for **{product_title}** — it was checking {old_cadence}{old_threshold}, "
-            f"now checking {new_cadence}{new_threshold}.\n\n"
+            f"now checking {new_cadence}{new_threshold}.\n"
+            f"{_immediate_line}"
             f"• **Watch ID:** `{existing['id']}`\n"
             f"• **Next check:** {format_ist_short(now) or '—'}\n"
             f"• **Manage:** say `pause watch {existing['id'][:8]}`, `resume watch {existing['id'][:8]}`, "
@@ -3494,6 +3885,7 @@ async def handle_continuous_monitoring_instruction(
         f"• **Monitored Target:** [{product_title} ↗]({target_url})\n"
         f"{cadence_line}"
         f"{alert_line}"
+        f"{_immediate_line}"
         f"{dns_note}"
         f"• **Next check:** {format_ist_short(now) or '—'}\n"
         f"• **Manage:** say `pause watch {mission_id[:8]}`, `resume watch {mission_id[:8]}`, "

@@ -514,52 +514,38 @@ _V4_MAPPED_PREFIX = ipaddress.ip_network("::ffff:0:0/96")
 def _canonical_ipv4(hostname: str) -> str | None:
     """Canonical dotted-quad for an inet_aton-style numeric host, or None.
 
-    Merge phase (v4, Stream D gaps D1/D2): mirrors monitor_check._canonical_ipv4.
-    Non-canonical spellings (decimal/hex/octal/short, e.g. 2130706433,
-    0x7f000001, 127.1) must be judged by the address the resolver will
-    actually use, never by the spelling.
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5): one shared
+    canonicalisation for every fetch path, never a per-path copy.
     """
-    try:
-        packed = socket.inet_aton(hostname)
-    except (OSError, ValueError):
-        return None
-    return socket.inet_ntoa(packed)
+    from .url_safety import canonical_ipv4
+
+    return canonical_ipv4(hostname)
 
 
 def _is_ip_safe(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> tuple[bool, Optional[str]]:
-    """Verify an IP address is a safe public endpoint, properly inspecting NAT64 / IPv4-mapped IPv6."""
-    if isinstance(ip, ipaddress.IPv6Address) and (ip in _NAT64_PREFIX or ip in _V4_MAPPED_PREFIX):
-        embedded_v4 = ipaddress.ip_address(ip.packed[-4:])
-        if (
-            embedded_v4.is_loopback
-            or embedded_v4.is_private
-            or embedded_v4.is_link_local
-            or embedded_v4.is_reserved
-            or str(embedded_v4) == "169.254.169.254"
-        ):
-            return False, f"Embedded IPv4 '{embedded_v4}' in IPv6 translation prefix is private/loopback."
-        return True, None
+    """Verify an IP address is a safe public endpoint, properly inspecting NAT64 / IPv4-mapped IPv6.
 
-    if (
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or str(ip) == "169.254.169.254"
-    ):
-        return False, f"Address '{ip}' is private, loopback, or cloud metadata."
-    return True, None
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5): the
+    browser/research policy admits no fixture address.
+    """
+    from .url_safety import ip_is_safe
+
+    return ip_is_safe(ip, allow_fixture=False)
 
 
 def is_safe_public_url(url_or_domain: str, resolver=None) -> tuple[bool, Optional[str]]:
     """Determine whether a URL or domain target is a safe, publicly reachable destination.
 
-    Rejects:
-    - Schemes other than http/https (e.g. file://, data:, javascript:)
-    - Embedded credentials in the authority (user:pass@host)
-    - Private, loopback, link-local, multicast, or reserved IP addresses
-    - Known cloud metadata and internal hostnames (AWS/GCP/Azure metadata)
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5) — the one
+    shared validator for every fetch path. Rejects non-http(s)
+    schemes, embedded credentials, private/loopback/link-local/
+    multicast/reserved IPs (including non-canonical IPv4 spellings,
+    percent-encoded hosts, trailing-dot hosts, and NAT64 / IPv4-mapped
+    IPv6 embeddings, all judged after canonicalisation), internal
+    hostnames, and embedded-private-IP domains (nip.io / sslip.io).
+    DNS failure FAILS CLOSED: a host that does not resolve is
+    rejected, never passed through (H5 — the old except-pass branch
+    here was the documented fail-open).
 
     ``resolver`` is an injectable DNS lookup with the same call shape
     as ``socket.getaddrinfo`` (``resolver(host, port, proto=...)``).
@@ -571,121 +557,24 @@ def is_safe_public_url(url_or_domain: str, resolver=None) -> tuple[bool, Optiona
     itself. It also makes the rebinding defense testable: a resolver
     returning 127.0.0.1 must still be rejected.
     """
-    if not url_or_domain:
-        return False, "Target URL or domain is empty."
-    resolve = resolver or socket.getaddrinfo
+    from .url_safety import is_safe_public_url as _shared_is_safe
 
-    target = url_or_domain.strip()
-    m_scheme = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*):", target)
-    if m_scheme:
-        scheme = m_scheme.group(1).lower()
-        if scheme not in ("http", "https"):
-            return False, f"Disallowed scheme '{scheme}': only http and https are permitted."
-        try:
-            parts = urllib.parse.urlsplit(target)
-        except Exception as e:
-            return False, f"Malformed URL: {e}"
-        if parts.username or parts.password:
-            return False, "Embedded credentials in URL authority are prohibited."
-        hostname = parts.hostname or ""
-    elif target.startswith("//"):
-        try:
-            parts = urllib.parse.urlsplit("http:" + target)
-            hostname = parts.hostname or ""
-        except Exception as e:
-            return False, f"Malformed URL: {e}"
-    else:
-        clean = target.split("/")[0].split("?")[0].split("#")[0]
-        if "@" in clean:
-            return False, "Embedded credentials in domain are prohibited."
-        hostname = clean.split(":")[0]
-
-    hostname = hostname.lower().strip()
-    if not hostname:
-        return False, "Empty hostname."
-    # Merge phase (v4, Stream D gap D2): a trailing dot is insignificant in
-    # DNS ("localhost." is "localhost") but defeats the internal-hostname
-    # check and the IP-literal parse below — strip it before any comparison,
-    # as monitor_check._validate_monitor_url already does.
-    hostname = hostname.rstrip(".")
-    if not hostname:
-        return False, "Empty hostname."
-
-    if (
-        hostname in INTERNAL_HOSTNAMES
-        or hostname.endswith(".internal")
-        or hostname.endswith(".local")
-        or hostname.endswith(".localhost")
-    ):
-        return False, f"Access to private/internal host '{hostname}' is blocked."
-
-    try:
-        ip = ipaddress.ip_address(hostname)
-        safe, err = _is_ip_safe(ip)
-        if not safe:
-            return False, err
-    except ValueError:
-        # Merge phase (v4, Stream D gaps D1/D2): non-canonical IPv4
-        # (decimal/hex/octal/short) — judge the canonical address the
-        # resolver will use, never the spelling. Mirrors
-        # monitor_check._canonical_ipv4.
-        canonical = _canonical_ipv4(hostname)
-        if canonical is not None:
-            ip = ipaddress.ip_address(canonical)
-            safe, err = _is_ip_safe(ip)
-            if not safe:
-                return False, err
-            return True, None
-        if "%" in hostname:
-            # A '%' is never a legitimate DNS name here (an IPv6 zone id
-            # was already consumed by the IP-literal check): it is a
-            # percent-encoded host, which WHATWG parsers (Chrome) decode
-            # to the real host. Reject rather than pass it on.
-            return False, f"Percent-encoded hostname '{hostname}' is blocked."
-        # Hostname is not an IP literal. Check for embedded private IPs in domain patterns (e.g. nip.io, sslip.io)
-        embedded_ip = re.search(
-            r"(?:127(?:\.\d+){3}|10(?:\.\d+){3}|192\.168(?:\.\d+){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2}|169\.254(?:\.\d+){2})",
-            hostname,
-        )
-        if embedded_ip:
-            return False, f"Embedded private IP pattern '{embedded_ip.group(0)}' in hostname '{hostname}' is blocked."
-
-        # DNS resolution and rebinding defense
-        try:
-            addr_info = resolve(hostname, None, proto=socket.IPPROTO_TCP)
-            for _, _, _, _, sockaddr in addr_info:
-                resolved_ip_str = sockaddr[0]
-                resolved_ip = ipaddress.ip_address(resolved_ip_str)
-                safe, err = _is_ip_safe(resolved_ip)
-                if not safe:
-                    return False, f"Hostname '{hostname}' resolves to private/internal IP '{resolved_ip_str}' ({err})."
-        except (socket.gaierror, socket.herror, TimeoutError, OSError):
-            # Target does not resolve during offline test or unreachable network
-            pass
-
-    return True, None
+    return _shared_is_safe(url_or_domain, resolver=resolver)
 
 
 def validate_redirect_chain(initial_url: str, redirect_urls: list[str], resolver=None) -> tuple[bool, Optional[str]]:
     """Validate an entire HTTP redirect chain for SSRF, internal IPs, and scheme downgrades.
 
-    Every single hop in the redirect chain must satisfy is_safe_public_url.
-    Rejects any hop that attempts to redirect into loopback, private networks, cloud metadata,
-    or dangerous protocols.
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5): every hop
+    is judged by the same shared validator as the initial URL, and
+    relative hop Locations are resolved against the previous hop.
     """
-    safe_init, init_err = is_safe_public_url(initial_url, resolver=resolver)
-    if not safe_init:
-        return False, f"Initial target rejected: {init_err}"
+    from .url_safety import validate_redirect_chain as _shared_chain
 
-    if len(redirect_urls) > 10:
-        return False, f"Redirect chain exceeds maximum permitted hops ({len(redirect_urls)} > 10)."
-
-    for idx, hop_url in enumerate(redirect_urls, start=1):
-        safe_hop, hop_err = is_safe_public_url(hop_url, resolver=resolver)
-        if not safe_hop:
-            return False, f"Redirect hop {idx} to '{hop_url}' rejected: {hop_err}"
-
-    return True, None
+    return _shared_chain(
+        initial_url, redirect_urls, allow_fixture=False,
+        resolver=resolver, dns_mode="always",
+    )
 
 
 def is_lookalike_or_suspicious(domain: str) -> tuple[bool, Optional[str]]:

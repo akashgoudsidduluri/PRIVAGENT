@@ -682,3 +682,23 @@ def test_detect_takeover_trigger_priority_otp_over_login():
         "https://shop.example.com/checkout") is True
     assert takeover_mod.is_payment_surface(
         "https://shop.example.com/browse") is False
+
+
+def test_takeover_notify_carries_session_id():
+    # Stream D: TAKEOVER_START/END carry the browser session id when
+    # known, so the extension can scope the takeover to that session
+    # instead of blocking every task. Without one, no sessionId key.
+    import asyncio
+
+    from app.loop_state import _notify_extension_takeover
+
+    hub = TakeoverHub()
+    asyncio.run(_notify_extension_takeover(hub, "task-1", True, session_id="sess-a"))
+    asyncio.run(_notify_extension_takeover(hub, "task-1", False, session_id="sess-a"))
+    assert hub.takeover_notifications[0] == {
+        "type": "TAKEOVER_START", "taskId": "task-1", "sessionId": "sess-a"}
+    assert hub.takeover_notifications[1] == {
+        "type": "TAKEOVER_END", "taskId": "task-1", "sessionId": "sess-a"}
+    hub2 = TakeoverHub()
+    asyncio.run(_notify_extension_takeover(hub2, "task-2", True))
+    assert hub2.takeover_notifications[0] == {"type": "TAKEOVER_START", "taskId": "task-2"}

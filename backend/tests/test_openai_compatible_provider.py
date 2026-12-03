@@ -392,3 +392,82 @@ def test_llm_models_reports_discovery_failure_honestly(monkeypatch):
     # seeded fallback always present so the dropdown is usable
     assert "glm-5.3-flash" in data["models"]
     provider_settings.reset_for_tests()
+
+
+# ---------------------------------------------------------------------------
+# Hatch VM egress proxy (Stream D2, 2026-12-03)
+#
+# In this VM outbound HTTPS goes through an authenticated egress proxy
+# that MITMs TLS with the Hatch CA. The provider routes through that
+# proxy EXPLICITLY (trust_env stays False) and verifies against the
+# system CA bundle — but only when the Hatch CA marker file exists,
+# so the behaviour is a no-op on any other machine.
+# ---------------------------------------------------------------------------
+
+def _vm_env(monkeypatch, *, marker: bool, bundle: bool, proxy: str | None):
+    from app.providers import openai_compatible as oc
+
+    def _isfile(path):
+        if path == oc._VM_EGRESS_CA:
+            return marker
+        if path == oc._SYSTEM_CA_BUNDLE:
+            return bundle
+        return False
+
+    monkeypatch.setattr(oc.os.path, "isfile", _isfile)
+    if proxy is None:
+        monkeypatch.delenv("https_proxy", raising=False)
+        monkeypatch.delenv("http_proxy", raising=False)
+    else:
+        monkeypatch.setenv("https_proxy", proxy)
+    return oc
+
+
+def test_vm_egress_proxy_needs_marker_and_proxy(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=False, bundle=True,
+                 proxy="http://user:pass@proxy.example:3128")
+    assert oc._vm_egress_proxy() == (None, True)
+    oc = _vm_env(monkeypatch, marker=True, bundle=True, proxy=None)
+    assert oc._vm_egress_proxy() == (None, True)
+
+
+def test_vm_egress_proxy_returns_explicit_proxy_and_system_bundle(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=True, bundle=True,
+                 proxy="http://hatch-runtime:s3cret@hatch-egress-proxy:3128")
+    url, verify = oc._vm_egress_proxy()
+    assert url == "http://hatch-runtime:s3cret@hatch-egress-proxy:3128"
+    assert verify == oc._SYSTEM_CA_BUNDLE
+
+
+def test_vm_egress_proxy_falls_back_to_hatch_ca_without_system_bundle(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=True, bundle=False,
+                 proxy="http://user:pass@proxy.example:3128")
+    _, verify = oc._vm_egress_proxy()
+    assert verify == oc._VM_EGRESS_CA
+
+
+def test_vm_egress_proxy_rejects_malformed_or_unauthenticated_proxy(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=True, bundle=True, proxy="not a url")
+    assert oc._vm_egress_proxy() == (None, True)
+    oc = _vm_env(monkeypatch, marker=True, bundle=True, proxy="http://proxy.example:3128")
+    assert oc._vm_egress_proxy() == (None, True)
+
+
+def test_provider_client_uses_vm_proxy_only_with_marker(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=True, bundle=True,
+                 proxy="http://user:pass@proxy.example:3128")
+    p = OpenAICompatibleProvider(api_key="k", base_url="http://localhost:8377/v1")
+    assert p._client._mounts and all(v is not None for v in p._client._mounts.values())
+    oc = _vm_env(monkeypatch, marker=False, bundle=True,
+                 proxy="http://user:pass@proxy.example:3128")
+    p = OpenAICompatibleProvider(api_key="k", base_url="http://localhost:8377/v1")
+    assert dict(p._client._mounts) == {}
+
+
+def test_provider_explicit_transport_ignores_vm_proxy(monkeypatch):
+    oc = _vm_env(monkeypatch, marker=True, bundle=True,
+                 proxy="http://user:pass@proxy.example:3128")
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    p = OpenAICompatibleProvider(
+        api_key="k", base_url="http://localhost:8377/v1", transport=transport)
+    assert dict(p._client._mounts) == {}

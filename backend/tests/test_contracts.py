@@ -89,6 +89,13 @@ def test_real_planner_omits_unset_optional_params(monkeypatch):
             }
 
     monkeypatch.setattr(agentLoop, "_provider_for_config", lambda: FakeProvider())
+    # Stream 1 (H1): a browser-action plan is refused when the
+    # extension is verified disconnected, so this wire-format test
+    # runs with the extension connected (the connection state is
+    # incidental to what it pins — no JSON nulls on the wire).
+    from app.hub import hub as _hub
+
+    monkeypatch.setattr(_hub, "extension_sockets", [object()])
     record = TaskRecord(task_id="wire-test", instruction="open flipkart")
     planner = agentLoop._real_planner(record)
 

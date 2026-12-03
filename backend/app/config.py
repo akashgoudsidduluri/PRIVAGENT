@@ -219,6 +219,20 @@ OLLAMA_MODEL = os.getenv("PRIVAGENT_OLLAMA_MODEL", "qwen2.5:7b").strip()
 # here or via the local-first / local-only flags below.
 if os.getenv("PRIVAGENT_PLANNER", "").strip():
     PROVIDER = os.getenv("PRIVAGENT_PLANNER", "").strip().lower()
+# C2: whether the operator EXPLICITLY chose the mock provider.
+# PROVIDER defaults to "mock" when no LLM key is configured, so
+# PROVIDER == "mock" alone cannot tell an explicit test-double choice
+# from "nothing configured" — and _provider_for_config must not
+# silently serve canned mock answers in the latter case. The mock
+# provider is therefore returned only when NAVIGATOR_PROVIDER or
+# PRIVAGENT_PLANNER was explicitly set to "mock" (a runtime selection
+# of mock via /api/llm/config is explicit too); otherwise a missing
+# provider raises ProviderUnavailable. The test suite opts into mock
+# the same way (see backend/tests/conftest.py).
+PROVIDER_EXPLICIT_MOCK = (
+    os.getenv("NAVIGATOR_PROVIDER", "").strip().lower() == "mock"
+    or os.getenv("PRIVAGENT_PLANNER", "").strip().lower() == "mock"
+)
 # Local-only: the planner chain is ollama -> fail. When Ollama is
 # unreachable the task fails honestly; it NEVER silently falls back to
 # a cloud provider, because that would send page data out after the

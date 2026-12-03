@@ -16,9 +16,12 @@ export type InboundMessage =
   | {
       // Task 4: takeover notifications. No payload, no action — the
       // extension just stops observing/screenshotting until TAKEOVER_END.
+      // Stream D: sessionId scopes the takeover to one browser session;
+      // without it the extension falls back to the global flag.
       type: "TAKEOVER_START" | "TAKEOVER_END";
       taskId: string;
       payload: unknown;
+      sessionId?: string;
     };
 
 const INBOUND_TYPES = new Set(["EXECUTE_ACTION", "TAKEOVER_START", "TAKEOVER_END"]);
@@ -39,7 +42,7 @@ export class Relay {
         return;
       }
       if (typeof msg !== "object" || msg === null) return;
-      const m = msg as { type?: string; taskId?: string; payload?: unknown; allowedDomains?: unknown };
+      const m = msg as { type?: string; taskId?: string; payload?: unknown; allowedDomains?: unknown; sessionId?: unknown };
       if (!m.type || !INBOUND_TYPES.has(m.type) || typeof m.taskId !== "string" || !m.taskId) return;
       for (const h of this.handlers) {
         try {
@@ -50,6 +53,7 @@ export class Relay {
             allowedDomains: Array.isArray(m.allowedDomains)
               ? m.allowedDomains.filter((d): d is string => typeof d === "string")
               : undefined,
+            sessionId: typeof m.sessionId === "string" && m.sessionId ? m.sessionId : undefined,
           });
         } catch {
           // A handler bug must not tear down the socket listener.

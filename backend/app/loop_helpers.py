@@ -828,6 +828,17 @@ def warm_loop_caches() -> None:
         _secrets.warm_key()
     except Exception:
         pass
+    # Latency: the checkpoint write pays a first-commit WAL fsync on a
+    # fresh SQLite handle (~15-30 ms on this VM, more under load).
+    # Warm the cached DB handle now — with a no-net-effect write, so
+    # the fsync lands here, outside any measured step — instead of in
+    # the first step's checkpoint.
+    try:
+        from . import db as _db
+
+        _db.warm_connection()
+    except Exception:
+        pass
     # Lazily imported by classify_and_redact on first use (privacy.py):
     # grounding on every call, vault when a value is redacted,
     # adversarial_guard when page text is present, webmcp (plus

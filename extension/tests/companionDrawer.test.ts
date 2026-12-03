@@ -56,3 +56,26 @@ describe("companion drawer timeline (Task 12 XSS audit)", () => {
       .toEqual(["Step 1", "Step 2"]);
   });
 });
+
+describe("companion drawer dashboard copy (M6)", () => {
+  it("names the configured dashboard origin, never a hardcoded port", async () => {
+    const { COMPANION_THOUGHTS, dashboardPhrase, setDashboardOriginForTests } =
+      await import("../src/companion/companionDrawer");
+    // No thought or reply template hardcodes a host/port: the only
+    // dashboard mention is the {dashboard} placeholder, filled from
+    // the configured dashboard URL at render time.
+    for (const thought of COMPANION_THOUGHTS) {
+      expect(thought).not.toContain("localhost");
+      expect(thought).not.toContain("5173");
+    }
+    expect(COMPANION_THOUGHTS.some(t => t.includes("{dashboard}"))).toBe(true);
+    // Unconfigured: the generic phrase contains no host at all.
+    setDashboardOriginForTests(null);
+    expect(dashboardPhrase()).toBe("your dashboard");
+    // Configured (e.g. the demo dashboard on another port): the copy
+    // names that origin.
+    setDashboardOriginForTests("http://localhost:4173/agent.html#agent-workspace");
+    expect(dashboardPhrase()).toBe("your dashboard at http://localhost:4173");
+    setDashboardOriginForTests(null);
+  });
+});

@@ -1,11 +1,12 @@
 import "./styles/agent.css";
 import { escapeHtml, linkify, linkLabel, renderMarkdown, safeHttpUrl, safeImageSrc } from "./sanitize";
 import { taskRouteLabel } from "./routeLabel";
-import { apiFetch, artifactUrl, wsUrl } from "./auth";
+import { apiFetch, artifactUrl, wsProtocols, API, wsBase, getApiBase, setApiBase } from "./auth";
 import { formatPlanStep, planPreviewTitle, type PlanPreviewStep } from "./planPreview";
 import { buildTimelineRows, formatDuration, timelineSummary } from "./timeline";
 
-const API = "http://localhost:8000";
+// API base comes from ./auth (localStorage privagentApiBase override,
+// default http://localhost:8000).
 
 // Workspace & Sidebar Elements
 let agentWorkspace: HTMLElement | null = null;
@@ -333,6 +334,10 @@ function initWorkspaceElements(): void {
       if (!res.ok) throw new Error(`Backend response HTTP ${res.status}`);
       const data = (await res.json()) as { task_id?: string; taskId?: string; chat_id?: string; chatId?: string };
       currentTaskId = data.task_id || data.taskId || null;
+      if (currentTaskId) {
+        const createdChat = data.chat_id || data.chatId || activeChatId;
+        if (createdChat) tasksByChat.set(createdChat, currentTaskId);
+      }
       if (missionAttachment) missionAttachment.value = "";
       renderAttachmentChips();
       activeChatId = activeChatId || data.chat_id || data.chatId || null;
@@ -478,6 +483,13 @@ let activeChatId: string | null = null;
 // overwrite the newer selection's feed.
 let selectChatGeneration = 0;
 let currentTaskId: string | null = null;
+// Stream D: one task id per chat, remembered from PROGRESS frames and
+// task creation. currentTaskId is only the VISIBLE chat's task —
+// without this map, a task running in another chat was forgotten the
+// moment its PROGRESS frames were (correctly) not rendered here, and
+// selectChat could only reconnect via the server's detail.active_task.
+// The map is the fallback when that detail lags or is absent.
+const tasksByChat = new Map<string, string>();
 let renderedTerminalTaskId: string | null = null;
 let stepCounter = 0;
 let cancelRequested = false;
@@ -1527,6 +1539,12 @@ async function loadChatList(options?: { autoSelect?: boolean }): Promise<void> {
 async function selectChat(chatId: string): Promise<void> {
   const gen = ++selectChatGeneration;
   activeChatId = chatId;
+  // Stream G: expose the active chat for the demo panels (email
+  // frequency chip posts into the active chat). Read-only mirror;
+  // demoPanels.ts reads window.__privagentActiveChatId and falls
+  // back to the most-recently-updated chat when it is absent.
+  (window as unknown as { __privagentActiveChatId?: string | null })
+    .__privagentActiveChatId = chatId;
   try {
     localStorage.setItem("privagent_active_chat_id", chatId);
   } catch {
@@ -1627,10 +1645,19 @@ async function selectChat(chatId: string): Promise<void> {
         addUserMessageItem(msg.content);
       } else if (msg.role === "agent") {
         lastAgentMsg = msg.content;
-        // Backend record only — never inferred from message text or
-        // evidence. "unknown" renders as a plain message, not a
-        // completion claim.
-        const msgState = (msg.task_id && backendStates.get(msg.task_id)) || "unknown";
+        // Backend record first — never guessed from message text.
+        // Fallback when the record is gone (404 → "unknown"): the
+        // turn's persisted evidence still says what happened. A failed
+        // turn was persisted with evidence "failed" (agentLoop), so
+        // "unknown" + failed evidence renders failed, never a plain
+        // message and never a forced "completed".
+        let msgState = (msg.task_id && backendStates.get(msg.task_id)) || "unknown";
+        if (msgState === "unknown") {
+          const ev = msg.evidence || "";
+          if (ev.includes("failed") || msg.content.startsWith("error:")) {
+            msgState = "failed";
+          }
+        }
         finalTaskState = msgState;
 
         // Rehydrate intermediate execution steps for this turn if present
@@ -1646,6 +1673,34 @@ async function selectChat(chatId: string): Promise<void> {
         }
 
         addCompletionStepItem(msgState, msg.content);
+        // Stream G: memory-hit badge. The backend verdict for a
+        // memory_recall turn is the exact message "Fact recalled
+        // from memory." (completion_verifier.py); anything else
+        // renders unchanged. Latency is the real task timing
+        // (plannerMs + observeMs + actMs) or "not recorded".
+        if (msg.content.trim() === "Fact recalled from memory." && stepsList?.lastElementChild) {
+          const badge = document.createElement("span");
+          badge.className = "demo-memory__badge";
+          badge.textContent = "✓ memory — no browser needed";
+          const item = stepsList.lastElementChild as HTMLElement;
+          item.appendChild(badge);
+          if (msg.task_id) {
+            void apiFetch(`${API}/api/task/${encodeURIComponent(msg.task_id)}`)
+              .then(r => (r.ok ? r.json() : null))
+              .then((t: unknown) => {
+                const task = (t ?? {}) as { plannerMs?: unknown; observeMs?: unknown; actMs?: unknown };
+                const total = ["plannerMs", "observeMs", "actMs"].reduce(
+                  (n, k) => n + (typeof task[k as keyof typeof task] === "number" ? (task[k as keyof typeof task] as number) : 0),
+                  0,
+                );
+                const meta = document.createElement("span");
+                meta.className = "demo-memory__meta";
+                meta.textContent = total > 0 ? `${total}ms — answered without opening the browser` : "latency not recorded";
+                item.appendChild(meta);
+              })
+              .catch(() => undefined);
+          }
+        }
         if (msg.evidence) {
           const urlMatch = msg.evidence.match(/https?:\/\/[^\s"'<>)]+/);
           const safeUrl = urlMatch ? safeHttpUrl(urlMatch[0]) : null;
@@ -1668,9 +1723,41 @@ async function selectChat(chatId: string): Promise<void> {
       updateStepsCount(totalSteps);
     }
 
-    // Check if there is an active in-flight task for this chat to reconnect to
-    if (detail.active_task && ["planning", "running", "awaiting_confirmation", "awaiting_takeover"].includes(detail.active_task.taskState)) {
-      const act = detail.active_task;
+    // Check if there is an active in-flight task for this chat to reconnect to.
+    // Stream D: the server's detail.active_task is authoritative, but it
+    // can lag a task this client already saw running (created in another
+    // tab, or a detail snapshot that predates it). Fall back to the
+    // per-chat task id remembered from PROGRESS frames (tasksByChat),
+    // verified live with one /api/task/ read — an in-flight task is
+    // adopted, a terminal/missing one drops the stale entry.
+    const IN_FLIGHT = ["planning", "running", "awaiting_confirmation", "awaiting_takeover"];
+    let activeTask: typeof detail.active_task = (detail.active_task && IN_FLIGHT.includes(detail.active_task.taskState))
+      ? detail.active_task
+      : null;
+    if (!activeTask) {
+      const remembered = tasksByChat.get(chatId);
+      if (remembered) {
+        try {
+          const r = await apiFetch(`${API}/api/task/${encodeURIComponent(remembered)}`);
+          if (r.ok) {
+            const t = (await r.json()) as { taskState?: string; message?: string; screenshot?: string | null; steps?: Array<{ message?: string; stepNum?: number }>; stepsDone?: number; takeover?: unknown };
+            if (t.taskState && IN_FLIGHT.includes(t.taskState)) {
+              activeTask = {
+                taskId: remembered, taskState: t.taskState, message: t.message ?? "",
+                screenshot: t.screenshot ?? null, steps: t.steps ?? [],
+                stepsDone: t.stepsDone, takeover: t.takeover,
+              } as typeof detail.active_task;
+            } else {
+              tasksByChat.delete(chatId);
+            }
+          } else if (r.status === 404) {
+            tasksByChat.delete(chatId);
+          }
+        } catch { /* offline — the server detail stands */ }
+      }
+    }
+    if (activeTask) {
+      const act = activeTask;
       currentTaskId = act.taskId;
       setButtonWorking(true);
       if (btnCancelMission) btnCancelMission.hidden = false;
@@ -2008,6 +2095,11 @@ interface MonitorAlert {
   summary?: string;
   created_at?: number | string | null;
   detected_at?: number | null;
+  // Stream A: the originating chat (outbox conversation_id / the
+  // watch's conversation_id). The pull + WS handler render an alert
+  // only when this is absent (back-compat) or equals the open chat.
+  chat_id?: string | null;
+  conversation_id?: string | null;
 }
 
 function alertEventId(ev: MonitorAlert): string {
@@ -2118,7 +2210,15 @@ async function pullMissedEvents(): Promise<void> {
     const events = data.events || [];
     // No toast storm on reconnect: missed alerts render quietly in
     // the timeline and the badge carries the count.
-    for (const ev of events) renderMonitorAlert(ev, { toast: false });
+    // Stream A: per-chat pull — an alert that belongs to another chat
+    // is never rendered into the open chat (the live bug: the Onida
+    // AC job's alerts landed in the LeetCode chat). Its durable chat
+    // message is still there when that chat opens.
+    for (const ev of events) {
+      const evChat = ev.chat_id ?? ev.conversation_id ?? null;
+      if (evChat && evChat !== activeChatId) continue;
+      renderMonitorAlert(ev, { toast: false });
+    }
     setUnreadBadge(typeof data.unread === "number" ? data.unread : events.length);
   } catch { /* offline — the next reconnect retries */ }
 }
@@ -2145,7 +2245,7 @@ function connectWebSocket(): void {
     window.clearTimeout(wsReconnectTimer);
     wsReconnectTimer = undefined;
   }
-  const ws = new WebSocket(wsUrl(`ws://localhost:8000/ws/client`));
+  const ws = new WebSocket(`${wsBase()}/ws/client`, wsProtocols());
   activeSocket = ws;
 
   ws.onopen = () => {
@@ -2189,6 +2289,21 @@ function connectWebSocket(): void {
       // SCHEDULED_JOB_BLOCKED (same treatment). CONTROL_STATE
       // refreshes watch cards and the unread badge.
       if (env.type === "MISSION_EVENT_TRIGGERED" || env.type === "SCHEDULED_JOB_BLOCKED" || env.type === "NOTIFICATION") {
+        // Stream A: same filter as PROGRESS frames — a NOTIFICATION /
+        // SCHEDULED_JOB_BLOCKED / MISSION_EVENT_TRIGGERED frame naming
+        // another chat is dropped, never rendered into the open chat.
+        // The result is still in that chat's history (db.add_message)
+        // and in the Activity feed. Frames with no chat_id
+        // (pre-migration rows, monitor alerts whose watch has no chat)
+        // still render, as before. Stream D closed the gap: the
+        // envelope now carries chat_id (change_detector.broadcast_event).
+        {
+          const frameChat = (env as { chat_id?: string | null; conversation_id?: string | null }).chat_id
+            ?? (env as { conversation_id?: string | null }).conversation_id
+            ?? (env as { payload?: { chatId?: string | null } }).payload?.chatId
+            ?? null;
+          if (frameChat && frameChat !== activeChatId) return;
+        }
         renderMonitorAlert({
           id: (env as { event_id?: string }).event_id,
           event_id: (env as { event_id?: string }).event_id,
@@ -2197,6 +2312,7 @@ function connectWebSocket(): void {
           title: (env as { title?: string }).title || (env as { payload?: { title?: string } }).payload?.title,
           message: (env as { message?: string }).message || (env as { payload?: { summary?: string } }).payload?.summary,
           created_at: (env as { created_at?: string }).created_at,
+          chat_id: (env as { chat_id?: string | null }).chat_id ?? (env as { conversation_id?: string | null }).conversation_id ?? null,
         }, { markRead: true });
         return;
       }
@@ -2207,6 +2323,12 @@ function connectWebSocket(): void {
         return;
       }
       if (env.type !== "PROGRESS") return;
+      // Stream D: remember every chat's running task, even one this
+      // view is not rendering — the map is what selectChat falls back
+      // to when the server's detail.active_task lags or is absent.
+      if (env.payload?.chatId && env.taskId) {
+        tasksByChat.set(env.payload.chatId, env.taskId);
+      }
       if (!currentTaskId || env.taskId !== currentTaskId) {
         if (activeChatId && env.payload.chatId === activeChatId) {
           currentTaskId = env.taskId;
@@ -2239,6 +2361,7 @@ function connectWebSocket(): void {
 
       if (["completed", "failed", "cancelled", "blocked"].includes(p.taskState)) {
         stopFallbackPolling();
+        if (p.chatId) tasksByChat.delete(p.chatId);
         renderCompletion(p.taskState, p.message, true, p.stepsDone);
         loadChatList();
         return;
@@ -2711,6 +2834,19 @@ async function initLlmSettings(): Promise<void> {
   wireModelModeToggle();
   $("btnLlmDiscover")?.addEventListener("click", () => { void discoverLlmModels(); });
   $("btnLlmSave")?.addEventListener("click", () => { void saveLlmSettings(); });
+  // M6: visible backend-base setting. Saving stores the base and
+  // reloads so every module re-reads it (API is read once per load).
+  $("btnApiBaseSave")?.addEventListener("click", () => {
+    const input = $("apiBaseUrl") as HTMLInputElement | null;
+    const status = $("apiBaseStatus");
+    if (!input) return;
+    if (setApiBase(input.value)) {
+      if (status) status.textContent = "Saved — reloading to reconnect…";
+      window.setTimeout(() => window.location.reload(), 400);
+    } else {
+      if (status) status.textContent = "Enter a valid base URL, e.g. http://localhost:8000";
+    }
+  });
 
   await refreshLlmSettings();
 }
@@ -2758,6 +2894,9 @@ async function refreshLlmSettings(): Promise<void> {
     if (!res.ok) return;
     const cfg = (await res.json()) as LlmConfig;
     refreshMockProviderBanner(cfg);
+    // M6: show the backend base this workspace is actually talking to.
+    const apiBaseInput = $("apiBaseUrl") as HTMLInputElement | null;
+    if (apiBaseInput) apiBaseInput.value = getApiBase();
     const providerSelect = $("llmProviderSelect") as HTMLSelectElement | null;
     if (providerSelect) {
       providerSelect.value = cfg.provider;

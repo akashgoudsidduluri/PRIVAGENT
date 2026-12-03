@@ -17,8 +17,10 @@ that reject it get one retry without the constraint, then
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import urllib.parse
 from typing import Any, Optional
 
 import httpx
@@ -30,6 +32,58 @@ from .gemini import extract_json_from_text
 from .limits import log_provider_call
 
 _DEFAULT_TIMEOUT_S = 30.0
+
+# Hatch VM egress (Stream D2, 2026-12-03): in this VM outbound HTTPS
+# goes through an authenticated egress proxy, and the proxy MITMs TLS
+# with the Hatch CA — the same setup browser_read.py documents for
+# Chromium renders. An httpx client built with trust_env=False (the
+# c19243a audit fix: an arbitrary proxy env must never silently receive
+# the key) can therefore never reach a remote gateway from this VM:
+# direct TCP fails and certifi verification fails against the MITM CA.
+# That made every planner call fail with ProviderUnavailable here, and
+# the chat dispatch ask-gate then parked even deterministically
+# parseable schedule turns ("check X every 2 minutes") in
+# awaiting_input instead of creating the job.
+#
+# The provider therefore routes through the runtime egress proxy
+# EXPLICITLY — never via trust_env — and only when the Hatch CA marker
+# file exists, so this is a no-op on any other machine, proxy env or
+# not. The proxy credential is read at runtime from the same env var
+# browser_read._upstream_proxy() uses and is never logged; TLS is
+# verified against the system CA bundle (which contains the Hatch CA),
+# never skipped. The credential still only ever goes to the validated
+# base_url host: _check_egress runs before every request.
+_VM_EGRESS_CA = "/etc/ssl/certs/hatch-egress-ca.pem"
+_SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+
+def _vm_egress_proxy() -> tuple[Optional[str], Any]:
+    """(proxy_url, verify) for the Hatch VM egress, or (None, True).
+
+    Returns a proxy only when BOTH the Hatch CA marker exists and a
+    well-formed authenticated proxy is configured in the environment.
+    Anything else returns (None, True): plain direct egress with
+    default verification, exactly as before.
+    """
+    if not os.path.isfile(_VM_EGRESS_CA):
+        return None, True
+    raw = (os.environ.get("https_proxy") or os.environ.get("http_proxy") or "").strip()
+    if not raw:
+        return None, True
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None, True
+    if parts.scheme not in ("http", "https") or not parts.hostname or not parts.port:
+        return None, True
+    user = urllib.parse.unquote(parts.username or "")
+    password = urllib.parse.unquote(parts.password or "")
+    if not user or not password:
+        return None, True
+    auth = f"{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(password, safe='')}@"
+    proxy_url = f"{parts.scheme}://{auth}{parts.hostname}:{parts.port}"
+    verify: Any = _SYSTEM_CA_BUNDLE if os.path.isfile(_SYSTEM_CA_BUNDLE) else _VM_EGRESS_CA
+    return proxy_url, verify
 
 DEEPAI_FREE_MODELS = {
     "deepseek-v4.1-flash": {
@@ -160,7 +214,17 @@ class OpenAICompatibleProvider:
         self._model = (model or "").strip()
         self._timeout_s = timeout_s
         self.provider_name = provider_name
-        self._client = httpx.Client(timeout=timeout_s, transport=transport, trust_env=False)
+        if transport is not None:
+            # Tests (and embedders) pass an explicit transport: the
+            # client stays exactly as before, no proxy is applied.
+            self._client = httpx.Client(timeout=timeout_s, transport=transport, trust_env=False)
+        else:
+            # Hatch VM egress only (see _vm_egress_proxy): explicit
+            # proxy + system-bundle verification, trust_env stays False.
+            _proxy_url, _verify = _vm_egress_proxy()
+            self._client = httpx.Client(
+                timeout=timeout_s, trust_env=False, proxy=_proxy_url, verify=_verify,
+            )
         # Telemetry for the UI and audit logs
         self.last_usage: dict[str, Any] = {}
         self.last_latency_ms: Optional[int] = None

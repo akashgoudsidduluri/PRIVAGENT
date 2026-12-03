@@ -420,3 +420,38 @@ def test_chat_stream_enforces_egress_gate(monkeypatch):
     with pytest.raises(ValueError, match="egress allow-list"):
         list(provider.chat_stream("hello"))
     assert calls == [], "no request — and no API key — may reach an unlisted host"
+
+
+# ---------------------------------------------------------------------------
+# Stream D: one browser step is atomic across tasks (Hub action lock)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_send_action_serialises_across_tasks():
+    """Two concurrent send_action calls must not interleave: the second
+    send reaches the extension only after the first result resolves.
+    Without the lock, both actions are in flight at once and each
+    focuses its own tab (ensureTabActive) mid-step."""
+    import asyncio
+
+    from app.hub import Hub
+
+    hub = Hub()
+    sent: list[str] = []
+
+    class FakeSocket:
+        async def send_json(self, message):
+            sent.append(message["taskId"])
+
+    hub.set_extension(FakeSocket())  # type: ignore[arg-type]
+    t1 = asyncio.create_task(hub.send_action("task-1", {"type": "observe"}))
+    await asyncio.sleep(0.05)
+    t2 = asyncio.create_task(hub.send_action("task-2", {"type": "observe"}))
+    await asyncio.sleep(0.05)
+    assert len(sent) == 1, "second action was sent before the first resolved"
+    hub.resolve_action(sent[0], {"ok": True})
+    assert await asyncio.wait_for(t1, timeout=2) == {"ok": True}
+    await asyncio.sleep(0.05)
+    assert len(sent) == 2, "second action was never sent after the first resolved"
+    hub.resolve_action(sent[1], {"ok": True})
+    assert await asyncio.wait_for(t2, timeout=2) == {"ok": True}

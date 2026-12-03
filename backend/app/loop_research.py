@@ -452,21 +452,51 @@ def _finalize_research_artifacts(
         except Exception:
             pass
 
+        # Stream C: an artifact is rendered ONLY when one was
+        # explicitly requested (see app.task_types). The old code
+        # defaulted to "docx" when nothing was named, so a bare
+        # research ask — and, worse, a monitoring objective misrouted
+        # into the research pipeline — always produced a file (the
+        # live PPTX bug). A caller that already resolved an explicit
+        # request passes requested_format / deliverable_type in
+        # working memory; a format named in the instruction counts
+        # too. When nothing is explicit, refuse to render: set the
+        # flag so _finalize_research_summary returns the research
+        # results as-is instead of reporting a deliverable failure.
+        # This is a refusal, not an error — no entry is added to
+        # research_artifact_errors.
+        from .task_types import (
+            artifact_explicitly_requested,
+            explicit_artifact_formats,
+        )
+
+        _instr = working_memory.get("instruction") or pkg.topic.objective or ""
+        _explicit = artifact_explicitly_requested(
+            _instr,
+            objective=working_memory.get("objective"),
+            requested_format=working_memory.get("requested_format"),
+            deliverable_type=working_memory.get("deliverable_type"),
+        )
+        if not _explicit:
+            working_memory["artifact_not_requested"] = True
+            return None
+
         # Determine requested deliverable formats (single or multiple).
         # Stream B: every format named in the instruction renders —
         # "a professional PDF report and Excel comparison sheet" must
-        # produce BOTH files, not just the first. The old code rendered
-        # only requested_format (single) plus a markdown/html/csv
-        # special case. Default stays "docx" when nothing is named,
-        # preserving the pre-existing behaviour for bare research asks.
+        # produce BOTH files, not just the first.
         from .research.pipeline import detect_all_requested_formats
 
         formats_to_render = detect_all_requested_formats(
-            working_memory.get("instruction") or pkg.topic.objective or "",
+            _instr,
             working_memory.get("requested_format"),
             working_memory.get("deliverable_type"),
-            default="docx",
         )
+        if not formats_to_render:
+            # Explicit via the objective's deliverables (artifact:<fmt>)
+            # without a format token in the instruction.
+            formats_to_render = explicit_artifact_formats(
+                _instr, objective=working_memory.get("objective")) or ["docx"]
 
         clean_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", pkg.topic.title.strip())[:40] or "Research_Report"
         generated_artifacts = []
@@ -606,6 +636,12 @@ def _finalize_research_summary(
         return summary
     primary_art = _finalize_research_artifacts(task_id, conversation_id, working_memory, summary)
     if not primary_art:
+        # Stream C: no artifact was requested, so none was rendered.
+        # The research results ARE the deliverable — return the
+        # summary as-is, with no "Deliverable failed" line. A
+        # renderer failure is the only no-artifact case that fails.
+        if working_memory.get("artifact_not_requested"):
+            return summary
         # R4-9: surface a renderer failure in the completion message
         # instead of returning a "completed" summary with no file.
         errors = working_memory.get("research_artifact_errors") or []

@@ -97,9 +97,17 @@ def test_tool_counts_come_from_registry():
 
 def test_gather_reads_live_sources(monkeypatch):
     # Provider + browser injected; connectors read from oauth_manager.
+    # H4: the live check is verify_connection(), not presence-only
+    # configured() — the stub follows the new contract (same
+    # assertions: Gmail live-verified, Slack not).
     monkeypatch.setattr(
-        "app.connectors.oauth.oauth_manager.configured",
-        lambda provider: provider == "gmail",
+        "app.connectors.oauth.oauth_manager.verify_connection",
+        lambda provider, force_check=False: {
+            "configured": provider == "google",
+            "connected": provider == "google",
+            "account": "akash@example.com" if provider == "google" else None,
+            "error": None,
+        },
     )
     state = gather_live_capability_state(
         browser_connected=False,

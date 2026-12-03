@@ -59,6 +59,12 @@
     </div>
   </header>
 
+  <!-- Stream G: always-visible live strip (Doing now / Found live /
+       Redacted on-device / Next up). Rendered by
+       src/visuals/demoPanels.ts from real backend endpoints; shows
+       an honest offline state when the server is down. -->
+  <div id="demoLiveBar" class="demo-livebar" hidden></div>
+
   <!-- Workspace Split Grid -->
   <nav id="controlNav" class="control-nav" aria-label="Control center"></nav>
   <div id="controlPage" class="control-page"></div>
@@ -90,6 +96,13 @@
         <ul class="chat-history-list" id="chatHistoryList">
           <li class="chat-history-empty">Loading missions...</li>
         </ul>
+      </div>
+
+      <!-- Stream G: scheduled tasks, Muse-style — rendered live from
+           GET /api/scheduled by src/visuals/demoPanels.ts. -->
+      <div class="chat-sidebar__section-label">SCHEDULED</div>
+      <div id="scheduledList" class="demo-scheduled">
+        <p class="demo-empty">Loading scheduled tasks…</p>
       </div>
     </aside>
 
@@ -123,6 +136,16 @@
         <span id="missionSubtext" class="agent-subtext"></span>
         <div class="composer-status" id="composerStatus">Local redaction on · Human gate on</div>
       </div>
+
+      <!-- Stream G: Today feed + memory/email cards, rendered live by
+           src/visuals/demoPanels.ts. Real notifications only — an
+           honest empty state when there is nothing yet. -->
+      <section class="demo-today" id="todayFeedWrap" aria-label="Today feed">
+        <div id="todayFeed">
+          <p class="demo-empty">Loading today’s updates…</p>
+        </div>
+      </section>
+      <div id="memoryEmailRow" class="demo-memory-email"></div>
 
       <!-- Human Credential / Action Banner (shown when sign-in or payment reached) -->
       <div class="human-gate" id="humanGate" hidden>
@@ -262,14 +285,29 @@
         </div>
       </div>
 
-      <!-- Privacy Sentinel — one status line, not three paragraphs.
-           The detail lives in Privacy Center. -->
+      <!-- Privacy Sentinel — Stream G: 3D shield orb (zero-dep canvas,
+           src/visuals/orb.ts) + live redaction counters + event feed,
+           rendered by src/visuals/demoPanels.ts from
+           GET /api/control/privacy. The before/after below is a
+           labelled EXAMPLE with illustrative values, never live data. -->
       <div class="inspector-card inspector-card--sentinel">
         <div class="inspector-card__header">
           <h4>PRIVACY SENTINEL</h4>
         </div>
-        <div class="inspector-card__body">
+        <div class="inspector-card__body" id="privacySentinelLive">
+          <canvas id="privacyOrb" class="demo-orb" aria-hidden="true"></canvas>
           <span class="sentinel-status"><span class="sentinel-dot" aria-hidden="true"></span>Local redaction on · human gate on</span>
+          <div class="demo-privacy__counters" data-role="counters">
+            <p class="demo-empty">Loading redaction counts…</p>
+          </div>
+          <div class="demo-privacy__feed" data-role="events"></div>
+          <div class="demo-privacy__example" aria-label="Redaction example">
+            <span class="demo-privacy__example-label">EXAMPLE — HOW REDACTION WORKS</span>
+            <div class="demo-privacy__example-row"><span>card</span><b>4111 1111 1111 1111</b><span>→</span><span class="tok">[CARD_REDACTED]</span></div>
+            <div class="demo-privacy__example-row"><span>phone</span><b>+91 98765 43210</b><span>→</span><span class="tok">[PHONE_REDACTED]</span></div>
+            <div class="demo-privacy__example-row"><span>token</span><b>sk-live-9f2…a1</b><span>→</span><span class="tok">[TOKEN_REDACTED]</span></div>
+            <p class="demo-privacy__example-note">Illustrative values, not your data. Real redactions are counted above — the raw values never leave your device, so no real before/after can be shown here.</p>
+          </div>
         </div>
       </div>
 
@@ -350,6 +388,16 @@
           <span id="llmSaveStatus" class="llm-status"></span>
         </div>
         <p class="llm-note">The API key is stored only in the backend process (never sent back to this page or written to task history). Model changes apply to the next mission without a restart.</p>
+        <h4 class="llm-section-title">Connection</h4>
+        <label class="llm-field">
+          <span>Backend base URL</span>
+          <input id="apiBaseUrl" type="text" placeholder="http://localhost:8000" spellcheck="false" />
+        </label>
+        <div class="llm-actions">
+          <button id="btnApiBaseSave" class="btn btn--sm btn--ghost" type="button">Save &amp; reload</button>
+          <span id="apiBaseStatus" class="llm-status"></span>
+        </div>
+        <p class="llm-note">Where this workspace talks to the backend. Change it when the backend runs on another host or port (for example the demo backend on :8001) — the page reloads to reconnect. The default is http://localhost:8000.</p>
       </div>
     </div>
   </div>
@@ -464,5 +512,6 @@
 
   <script type="module" src="/src/agentApp.ts"></script>
 <script type="module" src="/src/controlCenter.ts"></script>
+<script type="module" src="/src/visuals/demoPanels.ts"></script>
 </body>
 </html>

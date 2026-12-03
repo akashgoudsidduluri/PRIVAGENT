@@ -156,7 +156,90 @@ def _state(observation: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def _in_stock_state(state: dict) -> bool:
+    """Is this observation's page in stock? A STATE reading.
+
+    Shared by the atomic ``availability`` branch (which adds the
+    transition requirement: in stock now AND NOT in stock before)
+    and by compound legs (B9 — inside a compound an availability
+    leg is a state, not a transition; the compound itself provides
+    the change gating, so a compound must also fire when stock
+    flipped on an earlier tick and the price drops later).
+    """
+    blob = " ".join([str(state.get("text") or "")]
+                    + [str(e) for e in (state.get("elements") or [])])
+    low = blob.lower()
+    if re.search(r"\b(?:out of stock|sold out|currently unavailable|"
+                 r"notify me when available)\b", low):
+        return False
+    return bool(re.search(
+        r"\b(?:in stock|available to order|add to cart|buy now|"
+        r"in-stock)\b", low))
+
+
 def _triggered(condition: str, params: dict, before: dict, after: dict) -> tuple[bool, str]:
+    if condition == "compound":
+        # B9: AND/OR of atomic legs, each evaluated independently
+        # against the same before/after states. Legs are atomic
+        # only — nesting, daily_price (a digest, not a boolean)
+        # and unknown leg kinds are rejected loudly, never
+        # silently treated as a text change (the default branch
+        # below would do exactly that). One exception to the
+        # atomic rules: an availability leg is read as a STATE
+        # (in stock now?), not a transition — a compound must
+        # fire when stock flipped on an earlier tick and the
+        # price drops later (or vice versa); the compound-level
+        # first-run baselining and last-verdict dedup in
+        # evaluate_observation are the change gating, so the
+        # state reading cannot alert on a product that was always
+        # in stock and always cheap.
+        operator = str(params.get("operator") or "").strip().lower()
+        legs = params.get("conditions") or []
+        if operator not in ("and", "or"):
+            raise ValueError("compound condition needs operator 'and' or 'or'")
+        if not isinstance(legs, list) or len(legs) < 2 or len(legs) > 5:
+            raise ValueError("compound condition needs 2-5 legs")
+        _allowed_legs = {"below_price", "price_drop", "availability",
+                         "text_change", "new_listings", "release"}
+        leg_results: list[tuple[bool, str]] = []
+        for leg in legs:
+            if not isinstance(leg, dict):
+                raise ValueError("compound leg must be a condition object")
+            if leg.get("condition_type"):
+                from .monitoring_spec import normalize_stored_condition
+
+                leg_params = dict(leg.get("condition_params") or {})
+                for key, value in leg.items():
+                    if key not in ("condition_type", "kind", "type", "condition_params"):
+                        leg_params.setdefault(key, value)
+                leg_type, leg_params = normalize_stored_condition(
+                    leg["condition_type"], leg_params)
+            else:
+                # Inline spec-vocabulary leg: resolve it through
+                # the one translation layer, like a top-level
+                # condition (aliases, params and validation).
+                from .monitoring_spec import resolve_spec_condition
+
+                leg_type, leg_params = resolve_spec_condition(leg)
+            if leg_type not in _allowed_legs:
+                raise ValueError(
+                    f"{leg_type!r} cannot be a leg of a compound condition")
+            if leg_type == "availability":
+                in_stock = _in_stock_state(after)
+                leg_results.append(
+                    (in_stock, "In stock" if in_stock else "Out of stock"))
+            else:
+                leg_results.append(_triggered(leg_type, leg_params, before, after))
+        mets = [met for met, _ in leg_results]
+        met = all(mets) if operator == "and" else any(mets)
+        if met:
+            fired = [summary for (leg_met, summary) in leg_results if leg_met]
+            return True, " + ".join(fired)
+        unmet = "; ".join(
+            f"{leg.get('condition_type') or leg.get('kind')}: {summary}"
+            for leg, (leg_met, summary) in zip(legs, leg_results)
+            if not leg_met)
+        return False, f"Compound condition not met ({unmet})"
     if condition == "daily_price":
         # Daily price digest (e.g. "every morning at 9am, tell me the
         # price"): reports the current price on EVERY scheduled run,
@@ -210,6 +293,39 @@ def _triggered(condition: str, params: dict, before: dict, after: dict) -> tuple
         shown = ", ".join(new_items[:3])
         extra = f" and {len(new_items) - 3} more" if len(new_items) > 3 else ""
         return True, f"New listings: {shown}{extra}"
+    if condition == "availability":
+        # Stream A (§1/§6): stock availability — fires when the page
+        # goes from not-in-stock to in-stock. "In stock" is a state,
+        # but alerting on the first observation would fire for a
+        # product that was always in stock, so the first run only
+        # baselines (the caller only evaluates this when the state
+        # changed, and the baseline has no "before" stock state).
+        # Out-of-stock phrasing in the *before* text, or no stock
+        # phrasing at all, both count as "was not in stock".
+        # (Inside a compound, availability is a STATE — see the
+        # compound branch above — only the atomic form requires
+        # the transition.)
+        was = _in_stock_state(before)
+        now_in = _in_stock_state(after)
+        if now_in and not was:
+            return True, "Back in stock"
+        return False, "Out of stock" if not now_in else "In stock (no change)"
+    if condition == "release":
+        # Stream A (§1): a new release/version — fires when a
+        # version-like token (v2.0, 1.4.3, release 3.1) appears in
+        # the new observation that was not in the baseline. The
+        # first run only baselines (no "before" versions to compare).
+        _version_re = re.compile(r"\bv?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.]+)?\b")
+        blob = lambda s: " ".join([str(s.get("text") or "")]
+                                 + [str(e) for e in (s.get("elements") or [])])
+        before_versions = set(_version_re.findall(blob(before)))
+        after_versions = _version_re.findall(blob(after))
+        new_versions = [v for v in after_versions if v not in before_versions]
+        if not before_versions:
+            return False, "Baseline: no prior release to compare"
+        if not new_versions:
+            return False, "No new release"
+        return True, f"New release: {new_versions[0]}"
     if condition == "regex":
         pattern = str(params.get("pattern") or "")
         # A narrow, useful regex subset avoids catastrophic backtracking in
@@ -235,15 +351,65 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
                          task_id: str | None = None, observed_at: float | None = None,
                          db_path: str | None = None) -> dict[str, Any] | None:
     now = time.time() if observed_at is None else observed_at
+    # Stream A (§6): an observation with no usable content (empty
+    # text, no elements, no structured price) is an extraction
+    # failure, not a genuine observation. Persisting it would
+    # overwrite a verified baseline with an empty state — and could
+    # fake a change (or hide one) on the next tick. Raise instead;
+    # the scheduler records the failure and keeps the old baseline.
+    # Note: callers that pass a bare {"text": ...} dict (e.g. the
+    # control-center legacy helper) are unaffected unless the text
+    # is empty AND there are no elements and no price.
+    from .monitoring_spec import validate_observation
+
+    _obs_ok, _obs_kind, _obs_reason = validate_observation(observation)
+    if not _obs_ok:
+        raise ValueError(f"extraction_failure: {_obs_reason}")
     state = _state(observation)
     serialized = json.dumps(state, sort_keys=True)
     digest = hashlib.sha256(serialized.encode()).hexdigest()
     db.init_db(db_path)
+    # B2/B9: ensure the spec/lifecycle columns (incl.
+    # last_condition_met) exist BEFORE the write transaction
+    # below opens — an ALTER from a second connection while this
+    # one holds BEGIN IMMEDIATE would hit "database is locked".
+    from .monitoring_spec import ensure_monitoring_spec_schema
+
+    ensure_monitoring_spec_schema(db_path)
     with db.get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM monitoring_missions WHERE id=?", (mission_id,)).fetchone()
         if row is None:
             raise ValueError("unknown mission")
+        # B10/M4: an email-mission mirror (condition_type ==
+        # "email_intelligence") must never be evaluated here. The
+        # mirror's state (last_state_hash / next_run_at / alert hash)
+        # has no counterpart in email_monitoring_missions, so writing
+        # it would diverge the two rows — the exact divergence
+        # update_email_mission was built to prevent. Email missions
+        # are evaluated by the email tick (monitoring_scheduler routes
+        # them to run_email_mission_tick before any observation job);
+        # a call that reaches here with one is a routing bug, and
+        # refusing loudly is the only honest outcome.
+        if (row["condition_type"] or "") == "email_intelligence":
+            raise ValueError(
+                "email missions are evaluated by the email tick, not the change detector"
+            )
+        # B2: normalise the stored condition before evaluating —
+        # a legacy row (percent_discount / price_below / in_stock
+        # stored types, percent / value params) evaluates as its
+        # canonical kind even before migrate_legacy_conditions
+        # has rewritten it.
+        from .monitoring_spec import normalize_stored_condition
+
+        try:
+            _raw_params = json.loads(row["condition_params"] or "{}")
+        except Exception:
+            _raw_params = {}
+        if not isinstance(_raw_params, dict):
+            _raw_params = {}
+        condition_type, condition_params = normalize_stored_condition(
+            row["condition_type"], _raw_params)
         before = json.loads(row["last_state_json"] or "{}")
         changed = bool(row["last_state_hash"] and row["last_state_hash"] != digest)
         # A daily-price digest reports on every scheduled run, even when
@@ -255,16 +421,57 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
         # steady below-threshold price alerts once, not every tick.
         # Every other condition only fires on a change, and is
         # deduplicated by the alert hash.
-        if row["condition_type"] == "daily_price":
-            should_alert, summary = _triggered(row["condition_type"], json.loads(row["condition_params"] or "{}"),
+        compound_verdict: int | None = None
+        # The hash recorded as last_alert_hash. For most conditions
+        # it is the full state digest; below_price overrides it
+        # below (see the D1 note there).
+        alert_hash_to_store = digest
+        if condition_type == "daily_price":
+            should_alert, summary = _triggered(condition_type, condition_params,
                                                before, state)
             fire = should_alert
-        elif row["condition_type"] == "below_price":
-            should_alert, summary = _triggered(row["condition_type"], json.loads(row["condition_params"] or "{}"),
+        elif condition_type == "below_price":
+            should_alert, summary = _triggered(condition_type, condition_params,
                                                before, state)
-            fire = should_alert and digest != row["last_alert_hash"]
+            # D1 (2026-12-03, live Flipkart run): below_price is a
+            # STATE — should_alert stays True while the price sits
+            # under the threshold — so deduping on the full state
+            # digest re-fires whenever the page text wobbles
+            # (rotating offers, delivery copy) once the 60 s
+            # cooldown lapses, even at an unchanged price. The
+            # alert-worthy state is the PRICE under the threshold,
+            # not the page text: dedup on (condition, threshold,
+            # price). Same price + wobbled text stays silent; a
+            # further drop alerts once more; leaving and re-entering
+            # the state alerts again.
+            alert_digest = hashlib.sha256(json.dumps(
+                {"condition": "below_price",
+                 "threshold": condition_params.get("threshold"),
+                 "price": state.get("price")}, sort_keys=True).encode()).hexdigest()
+            fire = should_alert and alert_digest != row["last_alert_hash"]
+            alert_hash_to_store = alert_digest
+        elif condition_type == "compound":
+            # B9: a compound is a change condition — the first run
+            # only baselines (changed is False without a stored
+            # hash), and it fires once per genuine change. Dedup
+            # uses the stored last compound verdict, not the state
+            # digest: below -> above -> below again to the same
+            # price is a genuine new change and must re-fire, which
+            # a digest comparison would swallow.
+            if changed:
+                should_alert, summary = _triggered(condition_type, condition_params,
+                                                   before, state)
+                try:
+                    prev_met = row["last_condition_met"]
+                except (KeyError, IndexError, TypeError):
+                    prev_met = None
+                fire = bool(should_alert and not prev_met)
+                compound_verdict = 1 if should_alert else 0
+            else:
+                should_alert, summary = False, "Unchanged"
+                fire = False
         elif changed:
-            should_alert, summary = _triggered(row["condition_type"], json.loads(row["condition_params"] or "{}"),
+            should_alert, summary = _triggered(condition_type, condition_params,
                                                before, state)
             fire = should_alert and digest != row["last_alert_hash"]
         else:
@@ -286,7 +493,7 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
         except (KeyError, IndexError, TypeError, ValueError):
             pass
         last_alert = row["last_alert_at"]
-        if (fire and row["condition_type"] != "daily_price" and last_alert
+        if (fire and condition_type != "daily_price" and last_alert
                 and now - float(last_alert) < cooldown):
             fire = False
         if fire:
@@ -299,11 +506,21 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
                 VALUES(?,?,?,?,?,?,?,?)""", (event["id"], mission_id, task_id, now, row["title"],
                   summary, json.dumps(event["diff_data"]), digest))
             conn.execute("UPDATE monitoring_missions SET last_alert_hash=?,last_alert_at=? WHERE id=?",
-                         (digest, now, mission_id))
+                         (alert_hash_to_store, now, mission_id))
         from .monitoring_scheduler import next_due_at
         next_run = next_due_at(row["trigger_type"], row["schedule_cron"], row["interval_seconds"], now)
         conn.execute("""UPDATE monitoring_missions SET last_state_hash=?,last_state_json=?,last_run_at=?,next_run_at=?
             WHERE id=?""", (digest, serialized, now, next_run, mission_id))
+        if compound_verdict is not None:
+            # B9: record the compound verdict for the next tick's
+            # dedup (fire once per genuine change, re-fire on a
+            # genuine re-entry). Best-effort on a DB whose schema
+            # migration has not run — the tick must never fail here.
+            try:
+                conn.execute("UPDATE monitoring_missions SET last_condition_met=? WHERE id=?",
+                             (compound_verdict, mission_id))
+            except Exception:
+                pass
     return event
 
 
@@ -339,9 +556,27 @@ async def broadcast_event(event: dict[str, Any]) -> None:
     from starlette.websockets import WebSocketDisconnect, WebSocketState
     from .hub import hub
     created_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(event.get("detected_at") or time.time())))
+    # Stream A (§5): resolve the watch's chat FIRST so the live WS
+    # envelope carries it (the frontend drops a chat-tagged frame in
+    # any other chat) and the durable channels below can reuse it.
+    # A missing mission row means chat_id stays None and the frame
+    # renders everywhere, as before — never a crash.
+    chat_id = None
+    try:
+        mission_id = event.get("mission_id")
+        if mission_id:
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT conversation_id FROM monitoring_missions WHERE id=?",
+                    (mission_id,),
+                ).fetchone()
+                chat_id = row["conversation_id"] if row else None
+    except Exception:
+        chat_id = None
     envelope = {
         "type": "MISSION_EVENT_TRIGGERED",
         "mission_id": event.get("mission_id"),
+        "chat_id": chat_id,
         "taskId": event.get("task_id"),
         "title": event.get("title") or "Watch alert",
         "message": event.get("summary") or "",
@@ -364,17 +599,9 @@ async def broadcast_event(event: dict[str, Any]) -> None:
     # Durable channel: post the alert into the watch's conversation.
     # The frontend loads chat history on open, so this is visible on
     # reopen with no socket involved. Best-effort — a missing chat
-    # must never break the live broadcast above.
+    # must never break the live broadcast above. chat_id was resolved
+    # before the envelope (Stream A §5).
     try:
-        mission_id = event.get("mission_id")
-        chat_id = None
-        if mission_id:
-            with db.get_connection() as conn:
-                row = conn.execute(
-                    "SELECT conversation_id FROM monitoring_missions WHERE id=?",
-                    (mission_id,),
-                ).fetchone()
-                chat_id = row["conversation_id"] if row else None
         if chat_id:
             db.add_message(
                 chat_id,
@@ -401,6 +628,7 @@ async def broadcast_event(event: dict[str, Any]) -> None:
             str(event.get("summary") or ""),
             diff_data={"event_id": event.get("id"),
                        "mission_id": event.get("mission_id")},
+            conversation_id=chat_id,
         )
     except Exception:
         pass

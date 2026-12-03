@@ -29,7 +29,9 @@ describe("companion service worker hydration", () => {
       webNavigation: { onCommitted: { addListener: committed }, onCompleted: { addListener: completed } },
     });
     await import("../src/background");
-    await Promise.resolve();
+    // Two async storage reads (backend base, then token) precede the
+    // first WebSocket construction — flush macrotasks, not one microtask.
+    await new Promise(resolve => setTimeout(resolve, 0));
     expect(sockets.map(s => s.url)).toContain("ws://localhost:8000/ws/client");
     const listener = runtimeListener.mock.calls[0][0] as (message: any, sender: any, reply: (value: any) => void) => void;
     const allowedReply = vi.fn();
@@ -58,5 +60,59 @@ describe("companion service worker hydration", () => {
     listener({ type: "COMPANION_GATE", taskId: "task-1", decision: "approve" }, { id: "extension-id", tab: { id: 10 } }, vi.fn());
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(fetchMock).toHaveBeenCalledWith("http://localhost:8000/api/task/task-1/confirm", expect.objectContaining({ method: "POST" }));
+  });
+
+  it("honours a privagentBackendBase override for both sockets and REST", async () => {
+    const sockets: Array<{ url: string; addEventListener: ReturnType<typeof vi.fn> }> = [];
+    class Socket {
+      static OPEN = 1; static CONNECTING = 0;
+      readyState = 1;
+      addEventListener = vi.fn();
+      constructor(public url: string) { sockets.push(this); }
+    }
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({}) }));
+    vi.stubGlobal("WebSocket", Socket);
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("chrome", {
+      runtime: { id: "extension-id", onMessage: { addListener: vi.fn() } },
+      alarms: { create: vi.fn(), onAlarm: { addListener: vi.fn() } },
+      storage: {
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+        local: { get: vi.fn(async (key: string) => key === "privagentBackendBase" ? { privagentBackendBase: "http://127.0.0.1:8001" } : {}) },
+      },
+      tabs: { get: vi.fn(async () => ({ url: "https://example.org/" })), sendMessage: vi.fn(async () => ({})), create: vi.fn(async () => ({})) },
+      scripting: { executeScript: vi.fn(async () => []) },
+      webNavigation: { onCommitted: { addListener: vi.fn() }, onCompleted: { addListener: vi.fn() } },
+    });
+    await import("../src/background");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sockets.map(s => s.url)).toContain("ws://127.0.0.1:8001/ws/extension");
+    expect(sockets.map(s => s.url)).toContain("ws://127.0.0.1:8001/ws/client");
+  });
+
+  it("falls back to localhost:8000 on an invalid privagentBackendBase", async () => {
+    const sockets: Array<{ url: string; addEventListener: ReturnType<typeof vi.fn> }> = [];
+    class Socket {
+      static OPEN = 1; static CONNECTING = 0;
+      readyState = 1;
+      addEventListener = vi.fn();
+      constructor(public url: string) { sockets.push(this); }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
+    vi.stubGlobal("chrome", {
+      runtime: { id: "extension-id", onMessage: { addListener: vi.fn() } },
+      alarms: { create: vi.fn(), onAlarm: { addListener: vi.fn() } },
+      storage: {
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+        local: { get: vi.fn(async () => ({ privagentBackendBase: "not a url :::" })) },
+      },
+      tabs: { get: vi.fn(async () => ({ url: "https://example.org/" })), sendMessage: vi.fn(async () => ({})), create: vi.fn(async () => ({})) },
+      scripting: { executeScript: vi.fn(async () => []) },
+      webNavigation: { onCommitted: { addListener: vi.fn() }, onCompleted: { addListener: vi.fn() } },
+    });
+    await import("../src/background");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sockets.map(s => s.url)).toContain("ws://localhost:8000/ws/extension");
   });
 });

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -16,10 +17,24 @@ from typing import Any, Coroutine, Optional
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from .cancellation import cancelled_result, is_task_cancelled
+
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATES = {"completed", "failed", "cancelled"}
 MAX_RETAINED_TASKS = 200
+
+# H7: how long a chat waits for the shared browser tab before it is
+# told "tab busy, queued" instead of stalling. The old behaviour held
+# every other chat for the full 45 s action timeout; 10 s bounds the
+# stall while still letting a normal step (a few seconds) finish.
+# Override with PRIVAGENT_ACTION_LOCK_WAIT_S.
+ACTION_LOCK_WAIT_S = float(os.getenv("PRIVAGENT_ACTION_LOCK_WAIT_S", "10"))
+# Per-action step budget: a single extension action never waits
+# longer than this for its RESULT (the caller's timeout_s may ask
+# for less; it may not ask for more — an unbounded wait is how one
+# hung step stalled every chat).
+ACTION_STEP_BUDGET_S = 45.0
 
 
 @dataclass
@@ -112,6 +127,33 @@ class Hub:
         self.client_sockets: list[WebSocket] = []
         self.tasks: dict[str, TaskRecord] = {}
         self._action_results: dict[str, ActionResultSlot] = {}
+        # H7 (Stream 5): the global lock no longer serialises whole
+        # steps across chats. It is now only the *tab* lock — held
+        # while one action is in flight, because Chrome has one
+        # active tab and the extension focuses it before acting
+        # (ensureTabActive), so two concurrent dispatches yank the
+        # tab back and forth mid-step. Two changes bound the stall
+        # it used to cause:
+        #   * a caller waits at most ACTION_LOCK_WAIT_S to acquire
+        #     it; on expiry it gets a TAB_BUSY value (recoverable,
+        #     queued=True) instead of blocking for the 45 s action
+        #     timeout — the waiting chat is told "tab busy, queued"
+        #     and its loop retries, rather than stalling silently;
+        #   * steps within one chat are serialised by a *per-chat*
+        #     lock (see _chat_action_locks), so a chat's own steps
+        #     stay ordered while another chat's hung step can no
+        #     longer block them past the bounded wait.
+        # Alternative considered: dropping the global lock entirely
+        # and relying on per-chat locks — rejected, because two
+        # chats' actions would then interleave on the one active
+        # tab and each step's observation could belong to the other
+        # task's tab. The bounded wait keeps the atomicity and caps
+        # the cross-chat stall at ACTION_LOCK_WAIT_S.
+        self._action_lock = asyncio.Lock()
+        # Per-chat step locks, keyed by chat_id (task id when the
+        # task has no chat). Bounded: unlocked entries are pruned
+        # when the dict grows (see _chat_lock_for).
+        self._chat_action_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._max_retained_tasks = max_retained_tasks
         # Task 3: operator-attested profile report from the extension
@@ -122,6 +164,27 @@ class Hub:
     def set_extension_profile(self, info: dict[str, Any]) -> None:
         if isinstance(info, dict):
             self.extension_profile = dict(info)
+
+    # Stream C (§7): read-only helpers for background-execution
+    # decisions. A background executor asks "is a user task using
+    # the browser right now?" without taking the action lock or
+    # starting anything — the answer decides defer vs run (see
+    # app.task_types.background_browser_decision). These helpers do
+    # not change locking: the global _action_lock (Phase 2 H7) is
+    # untouched and owned by the 25-finding work.
+    def active_user_task_ids(self, *, exclude: Optional[str] = None) -> list[str]:
+        """Ids of non-terminal, non-background tasks (the user's
+        live work). Background tasks are not "user tasks" — a
+        monitoring tick must not defer behind another tick."""
+        return [
+            t.task_id for t in self.tasks.values()
+            if t.task_id != exclude
+            and t.state not in TERMINAL_STATES
+            and not t.background
+        ]
+
+    def has_active_user_task(self, *, exclude: Optional[str] = None) -> bool:
+        return bool(self.active_user_task_ids(exclude=exclude))
 
     @property
     def extension_ws(self) -> Optional[WebSocket]:
@@ -211,12 +274,86 @@ class Hub:
         for task in removable[:excess]:
             self.tasks.pop(task.task_id, None)
 
-    async def send_action(self, task_id: str, action: dict[str, Any], timeout_s: float = 45.0):
+    def _chat_lock_for(self, task_id: str) -> asyncio.Lock:
+        """The step lock for the chat that owns *task_id*.
+
+        Steps in one chat run in order; steps in different chats
+        proceed independently up to the bounded global tab lock.
+        A task with no chat gets its own lock (keyed by task id),
+        so chat-less work (e.g. the reload endpoint) never blocks
+        a chat and is never blocked by one.
+        """
+        record = self.tasks.get(task_id)
+        key = (record.chat_id if record is not None and record.chat_id else task_id)
+        lock = self._chat_action_locks.get(key)
+        if lock is None:
+            if len(self._chat_action_locks) > 500:
+                # Prune entries no other task is holding.
+                self._chat_action_locks = {
+                    k: v for k, v in self._chat_action_locks.items() if v.locked()
+                }
+            lock = asyncio.Lock()
+            self._chat_action_locks[key] = lock
+        return lock
+
+    async def send_action(self, task_id: str, action: dict[str, Any], timeout_s: float = 45.0,
+                          lock_wait_s: float | None = None):
+        """Execute one browser action, atomically per chat (H7).
+
+        Per-chat lock first (this chat's steps stay ordered), then
+        the global tab lock with a *bounded* wait: if another chat's
+        step holds the tab longer than ``lock_wait_s`` (default
+        :data:`ACTION_LOCK_WAIT_S`), this call returns a TAB_BUSY
+        value — ``ok: False, error.code TAB_BUSY, queued: True`` —
+        instead of stalling for the action timeout. Every caller
+        must check ``ok`` (audited, see below): TAB_BUSY is
+        recoverable, so the loop retries it; it is never a result.
+        A cancelled task returns the CANCELLED value at once, and a
+        cancel that lands mid-action aborts the wait (see
+        :meth:`_send_action_inner`) instead of waiting out the
+        timeout.
+
+        Caller audit (all check ``ok``; a timeout/TAB_BUSY/CANCELLED
+        value is never treated as a result):
+        * ``agentLoop`` init_session — ``if not init_res.get("ok")``
+          fails the task.
+        * ``agentLoop._LiveObservation`` — requires ``ok`` and an
+          observation, else re-observes / fails.
+        * ``loop_helpers._execute_with_retries`` — requires ``ok``;
+          TIMEOUT on a non-idempotent action returns at once,
+          TAB_BUSY (recoverable) is retried with backoff.
+        * ``long_memory.replay_skill_steps`` — ``ok is False``
+          fails the replay step to the planner.
+        * ``main.reload_extension`` — returns the result dict to its
+          API caller, which sees ``ok: False`` (no silent success).
+        """
+        if is_task_cancelled(task_id):
+            return cancelled_result()
+        wait_s = ACTION_LOCK_WAIT_S if lock_wait_s is None else max(0.0, float(lock_wait_s))
+        async with self._chat_lock_for(task_id):
+            if is_task_cancelled(task_id):
+                return cancelled_result()
+            try:
+                await asyncio.wait_for(self._action_lock.acquire(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                return {"ok": False, "error": {
+                    "code": "TAB_BUSY",
+                    "message": "browser tab busy — another chat's step is running; queued, retry shortly",
+                    "recoverable": True,
+                }, "queued": True}
+            try:
+                return await self._send_action_inner(task_id, action, timeout_s)
+            finally:
+                self._action_lock.release()
+
+    async def _send_action_inner(self, task_id: str, action: dict[str, Any], timeout_s: float = 45.0):
         if not self.extension_sockets:
             for _ in range(30):
                 await asyncio.sleep(0.1)
                 if self.extension_sockets:
                     break
+                if is_task_cancelled(task_id):
+                    return cancelled_result()
         if not self.extension_sockets:
             raise RuntimeError("EXTENSION_DISCONNECTED: Chrome extension not connected. Ensure NAVIGATOR extension is enabled at chrome://extensions")
 
@@ -250,8 +387,33 @@ class Hub:
                 slot.future.cancel()
             raise RuntimeError(f"EXTENSION_DISCONNECTED: send failed: {last_exc}")
 
+        # H7: the step budget is capped — a caller may ask for less,
+        # never for more than ACTION_STEP_BUDGET_S. While waiting,
+        # poll the cancellation token: a cancel aborts the wait at
+        # once (raising CancelledError after failing the slot) instead
+        # of waiting out the timeout, and the slot is released in the
+        # finally below either way. A late RESULT for a cancelled
+        # task is discarded by resolve_action's caller-side check —
+        # see abort_task_actions, which already fails the slot.
+        budget_s = min(float(timeout_s), ACTION_STEP_BUDGET_S)
+        wait_task: asyncio.Task = asyncio.ensure_future(
+            asyncio.wait_for(slot.future, budget_s))
         try:
-            return await asyncio.wait_for(slot.future, timeout_s)
+            while True:
+                done, _ = await asyncio.wait({wait_task}, timeout=0.05)
+                if done:
+                    break
+                if is_task_cancelled(task_id):
+                    wait_task.cancel()
+                    if not slot.future.done():
+                        slot.future.cancel()
+                    raise asyncio.CancelledError(f"task {task_id} cancelled")
+            # The result arrived — but a cancel may have raced it.
+            # A late success for a cancelled task is discarded, never
+            # returned as a result (B7).
+            if is_task_cancelled(task_id):
+                raise asyncio.CancelledError(f"task {task_id} cancelled")
+            return wait_task.result()
         except asyncio.TimeoutError:
             return {"ok": False, "error": {"code": "TIMEOUT", "message": "extension action timeout", "recoverable": True}}
         except asyncio.CancelledError:

@@ -4,7 +4,49 @@ import type { ActionResult } from "./contracts";
 import { authorizedCompanionTab, emptyCompanionState, nextCompanionState } from "./companion/companionState";
 import type { CompanionSnapshot } from "./companion/companionDrawer";
 
-const BACKEND_WS = "ws://localhost:8000/ws/extension";
+// Backend base URL — configurable, default preserves laptop behaviour.
+// The extension used to hardcode http://localhost:8000 in every WS/REST
+// call, which broke any install whose backend runs on another port (the
+// VM: :8000 is the Eclipse server, PrivAgent runs on :8001 — the
+// extension could not connect without a port proxy). Operator override
+// (service worker console):
+//   chrome.storage.local.set({ privagentBackendBase: "http://127.0.0.1:8001" })
+// Read fresh on every (re)connect, so a late-set value takes effect on
+// the next reconnect (~2s) without reloading the extension. An invalid
+// value falls back to the default; a missing one is the default.
+const BACKEND_BASE_STORAGE_KEY = "privagentBackendBase";
+const DEFAULT_BACKEND_BASE = "http://localhost:8000";
+async function getBackendBase(): Promise<string> {
+  try {
+    const value = await chrome.storage.local.get(BACKEND_BASE_STORAGE_KEY);
+    const raw = value?.[BACKEND_BASE_STORAGE_KEY];
+    if (typeof raw === "string") {
+      const base = raw.trim().replace(/\/+$/, "");
+      if (/^https?:\/\/[^/]+$/.test(base)) return base;
+    }
+  } catch { /* fall through to default */ }
+  return DEFAULT_BACKEND_BASE;
+}
+function wsUrl(base: string, path: string): string {
+  return `${base.replace(/^http/, "ws")}${path}`;
+}
+function apiUrl(base: string, path: string): string {
+  return `${base}${path}`;
+}
+
+// Dashboard URL — same override pattern; default is the vite dev server.
+//   chrome.storage.local.set({ privagentDashboardUrl: "http://localhost:4173/agent.html#agent-workspace" })
+const DASHBOARD_URL_STORAGE_KEY = "privagentDashboardUrl";
+const DEFAULT_DASHBOARD_URL = "http://localhost:5173/agent.html#agent-workspace";
+async function getDashboardUrl(): Promise<string> {
+  try {
+    const value = await chrome.storage.local.get(DASHBOARD_URL_STORAGE_KEY);
+    const raw = value?.[DASHBOARD_URL_STORAGE_KEY];
+    if (typeof raw === "string" && /^https?:\/\/\S+$/.test(raw.trim())) return raw.trim();
+  } catch { /* fall through to default */ }
+  return DEFAULT_DASHBOARD_URL;
+}
+
 const TOKEN_STORAGE_KEY = "privagentLocalToken";
 // Task 3: operator-attested isolated-profile flag. Chrome does not expose
 // the profile directory to extensions, so this is set by the operator
@@ -16,13 +58,15 @@ const ISOLATED_PROFILE_STORAGE_KEY = "privagentIsolatedProfile";
 const RECONNECT_MS = 2000;
 
 // Local operator token (Task 1). The backend requires a bearer token on
-// every /api/* route and accepts ?token= on its websocket endpoints.
-// The token is stored in chrome.storage.local under TOKEN_STORAGE_KEY.
-// Manual first-run step: open the extension service worker console and run:
+// every /api/* route and a valid token on its websocket endpoints
+// (C3: no token, no socket — an allow-listed Origin is not a
+// substitute). The token is stored in chrome.storage.local under
+// TOKEN_STORAGE_KEY. Manual first-run step: open the extension service
+// worker console and run:
 //   chrome.storage.local.set({ privagentLocalToken: "<token from backend/scripts/print_local_token.py>" })
 // (A token-entry UI in the extension is follow-up work.) Until a token
-// is stored, the extension connects without one and the backend accepts
-// the websocket with a warning log; REST calls without a token get 401.
+// is stored, both sockets close with 1008 and the close handler below
+// logs the pairing step once; REST calls without a token get 401.
 async function getBackendToken(): Promise<string | null> {
   try {
     const value = await chrome.storage.local.get(TOKEN_STORAGE_KEY);
@@ -33,10 +77,18 @@ async function getBackendToken(): Promise<string | null> {
   }
 }
 
-function withTokenQuery(url: string, token: string | null): string {
-  if (!token) return url;
-  const sep = url.includes("?") ? "&" : "?";
-  return `${url}${sep}token=${encodeURIComponent(token)}`;
+/**
+ * WebSocket auth (L1): the operator token travels as a
+ * Sec-WebSocket-Protocol value, never in the URL query string
+ * (?token= now exists only for artifact GETs). The token is offered
+ * as the second subprotocol value after the fixed marker: the backend
+ * checks it but selects only the marker, so the token is never
+ * reflected in the handshake. The operator token is hex, which is a
+ * valid subprotocol token.
+ */
+const WS_SUBPROTOCOL = "privagent.v1";
+function wsProtocols(token: string | null): string[] | undefined {
+  return token ? [WS_SUBPROTOCOL, token] : undefined;
 }
 
 async function getIsolatedProfileFlag(): Promise<boolean> {
@@ -76,18 +128,71 @@ async function authHeaders(): Promise<Record<string, string>> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+// REST call against the configured backend base (same override as the
+// websockets). Merges the operator token in; caller headers win on
+// non-auth keys, the token wins on Authorization.
+async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const base = await getBackendBase();
+  const headers = await authHeaders();
+  const initHeaders = (init?.headers ?? {}) as Record<string, string>;
+  return fetch(apiUrl(base, path), {
+    ...init,
+    headers: { ...initHeaders, ...headers },
+  });
+}
+
 const relay = new Relay();
 let socket: WebSocket | null = null;
 let isConnecting = false;
 let companionState: CompanionSnapshot = emptyCompanionState();
 let primaryTabId: number | null = null;
 let childTabIds: number[] = [];
+// Stream D: per-task companion snapshots. The drawer displays ONE task,
+// so the globals above are only the DISPLAYED task's mirror. Every
+// accepted PROGRESS packet updates its task's snapshot, so no task's
+// progress is lost when two browser tasks run together; display
+// ownership only moves when the displayed task is idle or terminal.
+// (A stashed task's own tab does not get COMPANION_STATE broadcasts
+// until it owns the display — the drawer is a single-task surface;
+// that is the remaining limitation, see the handler below.)
+const companionByTask = new Map<string, { state: CompanionSnapshot; primary: number | null; children: number[] }>();
+const TERMINAL_TASK_STATES = new Set(["completed", "failed", "cancelled", "blocked"]);
+// Bound the snapshot store: a long-lived service worker must not
+// accumulate one entry per task forever. Oldest-first eviction is
+// safe — an evicted task re-seeds from its next packet (timeline
+// reset, the pre-Stream-D behaviour).
+const COMPANION_SNAPSHOTS_MAX = 20;
+function trimCompanionSnapshots(): void {
+  while (companionByTask.size > COMPANION_SNAPSHOTS_MAX) {
+    const first = companionByTask.keys().next().value;
+    if (first === undefined) break;
+    companionByTask.delete(first);
+  }
+}
+
+function stashCompanion(taskId: string, packet: { taskState: string; stepsDone: number; message: string; instruction?: string; primaryTabId?: number | null; childTabIds?: number[] | null }): void {
+  const prior = companionByTask.get(taskId);
+  const state = nextCompanionState(prior?.state ?? emptyCompanionState(), { ...packet, taskId });
+  // Delete-then-set refreshes Map order, so iteration yields the most
+  // recently updated task last (used for post-terminal promotion).
+  companionByTask.delete(taskId);
+  companionByTask.set(taskId, {
+    state,
+    primary: typeof packet.primaryTabId === "number" ? packet.primaryTabId : (prior?.primary ?? null),
+    children: Array.isArray(packet.childTabIds)
+      ? packet.childTabIds.filter((id: unknown): id is number => typeof id === "number")
+      : (prior?.children ?? []),
+  });
+  trimCompanionSnapshots();
+}
+
 const restored = chrome.storage.session.get("companion").then(value => {
   const prior = value.companion as { state?: CompanionSnapshot; primary?: number; children?: number[] } | undefined;
   if (prior?.state?.taskId) {
     companionState = prior.state;
     primaryTabId = prior.primary ?? null;
     childTabIds = prior.children ?? [];
+    companionByTask.set(prior.state.taskId, { state: companionState, primary: primaryTabId, children: [...childTabIds] });
   }
 }).catch(() => {});
 
@@ -147,10 +252,28 @@ async function surfaceMissionEvent(data: any): Promise<void> {
   } catch { /* Surfacing must never break the relay. */ }
 }
 
+// C3: a 1008 close means the backend refused the socket for missing
+// / invalid operator token (or a disallowed Origin). Reconnecting
+// every 2s would never fix that, so say once — loudly — how to pair,
+// instead of silently retrying forever. The retry loop still runs so
+// a token stored later takes effect on the next reconnect.
+let wsAuthFailureLogged = false;
+function logWsAuthFailureOnce(socketName: string): void {
+  if (wsAuthFailureLogged) return;
+  wsAuthFailureLogged = true;
+  console.error(
+    `[navigator] ${socketName} refused (1008): no valid operator token. ` +
+      "Pair it once in the service worker console: " +
+      'chrome.storage.local.set({ privagentLocalToken: "<token from backend/scripts/print_local_token.py>" }) ' +
+      "then reload the extension.",
+  );
+}
+
 async function connectProgress(): Promise<void> {
   if (progressSocket && progressSocket.readyState <= WebSocket.OPEN) return;
   const token = await getBackendToken();
-  const ws = new WebSocket(withTokenQuery("ws://localhost:8000/ws/client", token));
+  const base = await getBackendBase();
+  const ws = new WebSocket(wsUrl(base, "/ws/client"), wsProtocols(token));
   progressSocket = ws;
   ws.onmessage = async event => {
     let data: any;
@@ -165,14 +288,37 @@ async function connectProgress(): Promise<void> {
     await restored;
     const packet = data.payload;
     if (!packet || packet.isBrowserTask === false) return;
-    if (typeof packet.primaryTabId !== "number" && data.taskId !== companionState.taskId) return;
-    // Each new task takes ownership only when the backend supplies a mission tab.
+    // Stream D: a packet for another task while one is displayed is
+    // stashed, never allowed to yank the drawer mid-task. The old
+    // guard below this (drop when no primaryTabId and a different
+    // task) is subsumed: a stashed packet needs no mission tab to be
+    // recorded, only to be displayed — and display requires the
+    // displayed task to be idle or terminal, or the same task.
+    const incomingId = data.taskId;
+    const displayedId = companionState.taskId;
+    const displayedDone = !displayedId || TERMINAL_TASK_STATES.has(companionState.status);
+    if (incomingId !== displayedId && !displayedDone) {
+      stashCompanion(incomingId, packet);
+      return;
+    }
+    // This packet owns the display. When taking over from a finished
+    // task, seed from the stashed snapshot so the task's earlier
+    // steps (and tab pointers) survive the handover.
+    const stashed = incomingId !== displayedId ? companionByTask.get(incomingId) : undefined;
+    if (stashed) {
+      companionState = stashed.state;
+      primaryTabId = stashed.primary;
+      childTabIds = [...stashed.children];
+    }
     if (typeof packet.primaryTabId === "number") primaryTabId = packet.primaryTabId;
     if (Array.isArray(packet.childTabIds)) childTabIds = packet.childTabIds.filter((id: unknown) => typeof id === "number");
     companionState = nextCompanionState(companionState, { ...packet, taskId: data.taskId });
+    companionByTask.delete(incomingId);
+    companionByTask.set(incomingId, { state: companionState, primary: primaryTabId, children: [...childTabIds] });
+    trimCompanionSnapshots();
     if (packet.taskState === "awaiting_confirmation") {
       try {
-        const response = await fetch(`http://localhost:8000/api/task/${encodeURIComponent(data.taskId)}`, { headers: await authHeaders() });
+        const response = await apiFetch(`/api/task/${encodeURIComponent(data.taskId)}`);
         if (response.ok) {
           const detail = await response.json();
           companionState.pendingGate = detail.pending_confirmation
@@ -181,8 +327,22 @@ async function connectProgress(): Promise<void> {
       } catch { /* Gate stays unavailable until backend reconnects. */ }
     }
     persistCompanion(); broadcastCompanion();
+    // Stream D: the displayed task just finished — if another task
+    // has stashed progress, promote the most recently updated one so
+    // its outcome surfaces in the drawer instead of waiting for a
+    // packet that may never come (it may already be terminal).
+    if (TERMINAL_TASK_STATES.has(companionState.status)) {
+      const others = [...companionByTask.entries()].filter(([id]) => id !== incomingId);
+      const next = others[others.length - 1];
+      if (next) {
+        companionState = next[1].state;
+        primaryTabId = next[1].primary;
+        childTabIds = [...next[1].children];
+        persistCompanion(); broadcastCompanion();
+      }
+    }
   };
-  ws.onclose = () => { if (progressSocket === ws) progressSocket = null; setTimeout(connectProgress, RECONNECT_MS); };
+  ws.onclose = (event?: { code?: number }) => { if (progressSocket === ws) progressSocket = null; if (event?.code === 1008) logWsAuthFailureOnce("/ws/client"); setTimeout(connectProgress, RECONNECT_MS); };
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
 
@@ -194,7 +354,8 @@ async function connect(): Promise<void> {
   isConnecting = true;
   try {
     const token = await getBackendToken();
-    const ws = new WebSocket(withTokenQuery(BACKEND_WS, token));
+    const base = await getBackendBase();
+    const ws = new WebSocket(wsUrl(base, "/ws/extension"), wsProtocols(token));
     socket = ws;
     ws.addEventListener("open", () => {
       console.log("[navigator] relay connected to backend");
@@ -212,10 +373,11 @@ async function connect(): Promise<void> {
         } catch { /* HELLO is informational; the relay works without it. */ }
       })();
     });
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (event?: { code?: number }) => {
       relay.detach(ws);
       if (socket === ws) socket = null;
       isConnecting = false;
+      if (event?.code === 1008) logWsAuthFailureOnce("/ws/extension");
       setTimeout(connect, RECONNECT_MS);
     });
     ws.addEventListener("error", () => {
@@ -294,12 +456,14 @@ let queue: Promise<void> = Promise.resolve();
 relay.onMessage(m => {
   // Task 4: takeover notifications are not actions — they flip the
   // extension's observe/screenshot flag and never enter the queue.
+  // Stream D: scoped to the session the backend names; without a
+  // session id the global flag is used (old behaviour).
   if (m.type === "TAKEOVER_START") {
-    setTakeoverActive(true);
+    setTakeoverActive(true, m.sessionId);
     return;
   }
   if (m.type === "TAKEOVER_END") {
-    setTakeoverActive(false);
+    setTakeoverActive(false, m.sessionId);
     return;
   }
   // The TAKEOVER variant's discriminant is itself a union
@@ -362,18 +526,18 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   void restored.then(() => {
     if (!isAuthorizedCompanionTab(sender.tab?.id)) return;
   if (message.type === "COMPANION_OPEN_DASHBOARD") {
-    chrome.tabs.create({url: "http://localhost:5173/agent.html#agent-workspace"});
+    void getDashboardUrl().then(url => { chrome.tabs.create({ url }); });
     return;
   }
   if (message.taskId !== companionState.taskId || !message.taskId) return;
   if (message.type === "COMPANION_GATE") {
     if (companionState.pendingGate?.taskId !== message.taskId || !["approve", "reject"].includes(message.decision)) return;
-    void authHeaders().then(headers => fetch(`http://localhost:8000/api/task/${encodeURIComponent(message.taskId)}/confirm`, {
-      method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ decision: message.decision }),
-    }).then(response => { if (response.ok) { companionState.pendingGate = null; persistCompanion(); broadcastCompanion(); } }));
+    void apiFetch(`/api/task/${encodeURIComponent(message.taskId)}/confirm`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision: message.decision }),
+    }).then(response => { if (response.ok) { companionState.pendingGate = null; persistCompanion(); broadcastCompanion(); } });
   }
   if (message.type === "COMPANION_CONTROL" && ["pause", "resume", "cancel"].includes(message.action)) {
-    void authHeaders().then(headers => fetch(`http://localhost:8000/api/task/${encodeURIComponent(message.taskId)}/${message.action}`, { method: "POST", headers }));
+    void apiFetch(`/api/task/${encodeURIComponent(message.taskId)}/${message.action}`, { method: "POST" });
   }
   });
 });

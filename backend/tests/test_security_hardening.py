@@ -409,6 +409,7 @@ def test_explicit_mock_provider_wins_over_api_keys(monkeypatch):
     from app.providers.mock import MockProvider
 
     monkeypatch.setattr(agentLoop.config, "PROVIDER", "mock", raising=False)
+    monkeypatch.setattr(agentLoop.config, "PROVIDER_EXPLICIT_MOCK", True, raising=False)
     monkeypatch.setattr(agentLoop.config, "GROQ_API_KEY", "present-but-ignored", raising=False)
     monkeypatch.setattr(agentLoop.config, "GEMINI_API_KEY", "present-but-ignored", raising=False)
     assert isinstance(agentLoop._provider_for_config(), MockProvider)

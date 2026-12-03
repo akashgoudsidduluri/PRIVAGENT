@@ -4,3 +4,33 @@
 /live/backend-copy/
 **/__pycache__/
 *.pyc
+
+# Dependencies and build output (never commit)
+node_modules/
+extension/node_modules/
+dist/
+extension/dist/
+frontend/dist/
+
+# Local runtime data — SQLite DBs, agent memory store, artifacts, logs (never commit)
+# Contains live task records, PII-adjacent data, and local-only memory seeds.
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets and local config (never commit)
+.env
+backend/.env
+*.env
+*.pem
+*.key
+
+# Demo rehearsal notes (local only — contains account emails, do not publish)
+DEMO-REHEARSAL-2026-12-04.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

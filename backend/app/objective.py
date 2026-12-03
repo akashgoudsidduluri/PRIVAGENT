@@ -70,6 +70,7 @@ INTENTS = frozenset({
     "greet",
     "capability_query",
     "simple_search",
+    "price_check",
     "research",
     "monitor_product",
     "monitor_website",
@@ -111,6 +112,13 @@ _MONITOR_INTENTS = frozenset({
 COMPLETION_CRITERIA: dict[str, list[str]] = {
     "simple_search": [
         ">=1 real search result with title+url, returned to the user",
+    ],
+    # Stream B: a one-off price check is an immediate read, never a
+    # watch/job/artifact — its completion is a price (or an honest
+    # "Price unavailable") in the reply, with nothing persisted.
+    "price_check": [
+        "a price (or an honest 'Price unavailable' with the reason) with product name, site and link, returned to the user",
+        "no watch, scheduled job or artifact created",
     ],
     "research": [
         ">=3 accepted sources (HTTP 200, not 404/403/short)",
@@ -253,6 +261,11 @@ class Objective:
     # build_objective). Distinct from semantic_failed, which is a
     # transient failure of a real provider.
     semantic_unavailable: bool = False
+    # Stream 4 (B4): the one short clarifying question for a genuinely
+    # ambiguous request, when the feature layer produced one. It is
+    # dispatch-local provenance like source/semantic_failed, NOT part
+    # of the serialized objective schema (popped in to_dict).
+    clarification_question: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         # Stream B (CONTRACTS6): ``source`` / ``semantic_failed`` are
@@ -265,6 +278,7 @@ class Objective:
         data.pop("source", None)
         data.pop("semantic_failed", None)
         data.pop("semantic_unavailable", None)
+        data.pop("clarification_question", None)
         return data
 
     @classmethod
@@ -320,6 +334,7 @@ def _make_objective(
     source: str = "deterministic",
     semantic_failed: bool = False,
     semantic_unavailable: bool = False,
+    clarification_question: Optional[str] = None,
 ) -> Objective:
     defaults = _defaults_for_intent(primary_intent)
     return Objective(
@@ -339,6 +354,7 @@ def _make_objective(
         source=source,
         semantic_failed=semantic_failed,
         semantic_unavailable=semantic_unavailable,
+        clarification_question=clarification_question,
     )
 
 
@@ -365,7 +381,7 @@ _WEBSITE_NOUN_RE = re.compile(
 _PRICE_NOUN_RE = re.compile(r"\b(?:price|prices|pricing|cost|₹|\$)\b", re.IGNORECASE)
 
 _MONITOR_VERB_RE = re.compile(
-    r"\b(?:keep\s+an\s+eye\s+on|keep\s+a?\s*watch\s+on|monitor|track|watch|alert|notify)\b",
+    r"\b(?:keep\s+an\s+eye\s+on|keep\s+a?\s*watch\s+on|monitor|track|watch|alert|notify|ping)\b",
     re.IGNORECASE,
 )
 _SEARCH_VERB_RE = re.compile(
@@ -704,6 +720,58 @@ def _extract_product(text: str) -> str:
         phrase = _clean_phrase(tail)
         if phrase:
             return phrase
+    # Shape 2b: "what is the price of X" / "how much does X cost" —
+    # no monitor/search verb, so shapes 1–2 never fire. Only when
+    # no verb was found at all (a statement such as "the price of X
+    # is Y" must never become a product name) and the text is an
+    # ask (what/how-much/tell-me/show-me). The "price of" clause
+    # names the product; a pronoun-only object ("the price of
+    # this") still returns "" via _clean_phrase.
+    if verb_m is None and re.search(
+        r"^\s*(?:what(?:'s| is)|how\s+much|tell\s+me|show\s+me)\b",
+        clean,
+        re.IGNORECASE,
+    ):
+        m = re.search(r"\b(?:price|cost)\s+of\s+(.+)$", clean, re.IGNORECASE)
+        if m:
+            phrase = _clean_phrase(m.group(1))
+            if phrase:
+                return phrase
+        m = re.search(
+            r"\bhow\s+much\s+(?:does|do|is|would)\s+(?:the\s+)?(.+?)\s+(?:cost|price)\b",
+            clean,
+            re.IGNORECASE,
+        )
+        if m:
+            phrase = _clean_phrase(m.group(1))
+            if phrase:
+                return phrase
+    # Shape 2c (Stream D §8): notification opener + when/if — "tell me
+    # when X drops below Y", "ping me if X shows up in stock … for
+    # less than ₹Y". Shapes 1–2 never fire here (no monitor/search
+    # verb in the opener) and Shape 3's _cut_tails deletes everything
+    # after "when"/"if", so without this shape the product is "" and
+    # the turn falls through to conversational — even though
+    # _parse_condition already parsed the threshold and Stream B's
+    # paraphrase parser already understands the same sentence. The
+    # guard mirrors Shape 3: only when a condition is named, so a
+    # bare "tell me when the meeting starts" still extracts nothing.
+    if _parse_condition(clean) is not None:
+        _opener_m = re.match(
+            r"^\s*(?:please\s+)?(?:tell\s+me|ping\s+me|notify\s+me|alert\s+me|let\s+me\s+know)\s+(?:when|if)\s+",
+            clean,
+            re.IGNORECASE,
+        )
+        if _opener_m:
+            _rest = clean[_opener_m.end():]
+            _verb_m = re.search(
+                r"\s+(?:drops?|falls?|goes?|gets?|is|shows?\s+up|comes?\s+back)\b",
+                _rest,
+                re.IGNORECASE,
+            )
+            _phrase = _clean_phrase(_rest[: _verb_m.start()] if _verb_m else _rest)
+            if _phrase:
+                return _phrase
     # Shape 3: no verb at all — the whole instruction minus openers
     # and tails, but ONLY when a condition is named ("iPhone 17 10%
     # off" as a statement). An interval alone ("iPhone 17 every 10
@@ -737,6 +805,21 @@ def _extract_search_query(text: str) -> str:
     ).strip()
     clean = re.sub(
         r"^(?:the\s+)?price\s+of\s+",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    # A "what is the price of X" / "how much does X cost" ask: the
+    # question opener is not the query (Stream B — the price_check
+    # objective carries the product; the query must match it).
+    clean = re.sub(
+        r"^(?:what(?:'s| is)|how\s+much(?:\s+(?:is|does|do|would))?)\s+(?:the\s+)?",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    clean = re.sub(
+        r"^(?:the\s+)?(?:price\s+of\s+|cost\s+of\s+)",
         "",
         clean,
         flags=re.IGNORECASE,
@@ -843,6 +926,10 @@ SEMANTIC_PROMPT = (
     "Rules: an interval (\"every 10 minutes\") is a parameter, never evidence of an email intent; "
     "an email intent needs an email/inbox noun; pronouns, intervals, conditions and notification phrases "
     "are never part of a product name or search query.\n"
+    "\"price_check\" is a ONE-OFF immediate price read (\"check the price of X\", \"what is the price of X\") — "
+    "it creates no watch, no scheduled job and no artifact. \"monitor_product\" needs a monitor verb "
+    "(watch/monitor/track/alert) or an interval or a price condition (below \\u20b9X, N% off); "
+    "a bare \"check the price\" with none of those is price_check, never monitor_product.\n"
     "Instruction: "
 )
 
@@ -1181,7 +1268,61 @@ def _monitor_intent(
         and notify
     ):
         return "monitor_product"
+    # Stream D (§8): the same notification-opener shape with an
+    # absolute threshold — "tell me when X drops below ₹Y", "ping me
+    # if X … for less than ₹Y". The percent_discount branch above
+    # already routes this shape; an absolute threshold is the same
+    # ask with a number instead of a percent. Guarded by `notify`
+    # (a tell/ping/notify opener) + a parsed condition, so a bare
+    # statement ("X costs ₹Y") still does not become a watch.
+    if (
+        product
+        and condition is not None
+        and condition.get("kind") == "absolute_price"
+        and notify
+    ):
+        return "monitor_product"
     return None
+
+
+def _price_check_fires(
+    t: str,
+    *,
+    product: str,
+    target_url: Optional[str],
+    has_price: bool,
+    interval: Optional[int],
+    condition: Optional[dict[str, Any]],
+) -> bool:
+    """The one-off price-check rule (Stream B, cascade §10.5) if it
+    fires, else False.
+
+    "Check the price of X" / "what is the price of X" is an
+    immediate read, not a watch: it fires ONLY when there is a price
+    noun (or a how-much-cost ask) naming a product/URL and NONE of
+    the watch signals — no monitor verb, no interval, no price
+    condition, no schedule cadence. Any one of those makes it a
+    monitor/schedule turn instead, so this rule can never mint a
+    watch or a job. A pronoun-only object ("check the price of
+    this") has no product here and does not fire.
+    """
+    if interval is not None or condition is not None:
+        return False
+    if _MONITOR_VERB_RE.search(t):
+        return False
+    if _SCHEDULE_CADENCE_RE.search(t):
+        return False
+    if not (product or target_url):
+        return False
+    if has_price and _SEARCH_VERB_RE.search(t):
+        return True
+    if re.search(r"\bwhat(?:'s| is)\b[^.\n]{0,60}?\bprice\b", t, re.IGNORECASE):
+        return True
+    if re.search(r"\bhow\s+much\b[^.\n]{0,60}?\b(?:cost|price)\b", t, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:tell|show)\s+me\b[^.\n]{0,40}?\bprice\b", t, re.IGNORECASE):
+        return True
+    return False
 
 
 def _schedule_fires(t: str, *, monitor_fires: bool) -> bool:
@@ -1205,9 +1346,15 @@ def _search_fires(
     monitor_fires: bool,
     control_fires: bool,
     email_polling_fires: bool,
+    price_check_fires: bool = False,
 ) -> bool:
     """The simple_search rule (cascade §11) if it fires, else False."""
     if not _SEARCH_VERB_RE.search(t) or not query:
+        return False
+    if price_check_fires:
+        # A one-off price ask owns the instruction ("check the price
+        # of X" is a price_check, not a search); the "check" inside
+        # it is not a second intent.
         return False
     if monitor_fires:
         # A monitor verb + object owns the instruction ("watch the
@@ -1338,6 +1485,20 @@ def _deterministic_families(
     if _EXPORT_RE.search(t) and not _RESEARCH_WORD_RE.search(t):
         families["export"] = "artifact_request"
 
+    # §10.5. One-off price check (Stream B): an immediate read, never
+    # a watch. Guarded by _price_check_fires — any monitor/interval/
+    # condition/schedule signal keeps it out, so it can never claim
+    # a watch turn.
+    if _price_check_fires(
+        t,
+        product=product,
+        target_url=target_url,
+        has_price=has_price,
+        interval=interval,
+        condition=condition,
+    ):
+        families["price_check"] = "price_check"
+
     # §11. Simple search (guarded: see _search_fires).
     if _search_fires(
         t,
@@ -1345,6 +1506,7 @@ def _deterministic_families(
         monitor_fires=monitor is not None,
         control_fires=control is not None,
         email_polling_fires=email_polling,
+        price_check_fires="price_check" in families,
     ):
         families["simple_search"] = "simple_search"
 
@@ -1357,6 +1519,81 @@ def _deterministic_families(
         families["navigate"] = "browser_task"
 
     return families
+
+
+def _objective_from_feature(
+    raw: str,
+    t: str,
+    feature: Any,
+    *,
+    references: list[str],
+    secondary: list[str],
+) -> Objective:
+    """Build an Objective from a confident feature classification
+    (Stream 4, B4). The monitor branch mirrors the deterministic
+    cascade's ``_monitor_objective`` (same default condition and
+    missing list) so a feature-routed watch carries the same shape
+    as a rule-routed one; the other branches mirror their cascade
+    sections' entities. ``source`` is "semantic": the feature layer
+    is semantic classification, so dispatch treats it exactly like a
+    model classification (a semantic research objective overrides a
+    legacy conversational intent the same way).
+    """
+    entities = dict(getattr(feature, "entities", {}) or {})
+    entities.pop("condition_kinds", None)
+    entities.pop("has_email", None)
+    entities.pop("has_product", None)
+    entities.pop("has_website", None)
+    entities.pop("has_price", None)
+    entities.pop("notify", None)
+    primary = feature.canonical_intent
+    interval = entities.pop("interval_seconds", None)
+    condition = entities.pop("condition", None)
+    target_url = entities.pop("target_url", None)
+    product = entities.pop("product", "") or ""
+    if primary in _MONITOR_INTENTS:
+        cond = condition
+        missing: list[str] = []
+        if cond is None:
+            cond = {"kind": "price_change", "value": None, "operator": None}
+            missing.append("notification_condition")
+        if interval is None:
+            missing.append("check_interval")
+        ent: dict[str, Any] = dict(entities)
+        if product and "product" not in ent and primary != "monitor_new_listings":
+            ent["product"] = product
+            brand = _detect_brand(product)
+            if brand:
+                ent["brand"] = brand
+        if target_url:
+            ent["url"] = target_url
+        return _make_objective(
+            raw, primary, secondary_intents=secondary, entities=ent,
+            references=references, interval_seconds=interval,
+            condition=cond, target_url=target_url, missing=missing,
+            source="semantic",
+        )
+    ent = dict(entities)
+    if product and "product" not in ent:
+        ent["product"] = product
+        brand = _detect_brand(product)
+        if brand:
+            ent["brand"] = brand
+    if primary == "research":
+        query = _extract_search_query(t)
+        if query:
+            ent["query"] = query
+    elif primary in ("price_check", "simple_search"):
+        query = _extract_search_query(t)
+        if query:
+            ent["query"] = query
+    elif primary == "browser_task" and target_url:
+        ent["url"] = target_url
+    return _make_objective(
+        raw, primary, secondary_intents=secondary, entities=ent,
+        references=references, interval_seconds=interval,
+        condition=condition, target_url=target_url, source="semantic",
+    )
 
 
 def build_objective(
@@ -1386,6 +1623,21 @@ def build_objective(
     raw = text or ""
     t = raw.strip()
     ctx = context or {}
+    # Stream 4 (B4): a context-dependent follow-up ("and make it 5
+    # minutes", "what about the cheaper one") is rewritten against
+    # the previous turn's product/topic before any rule runs, so the
+    # rewritten instruction classifies like a self-contained one.
+    # The rewrite is conservative — it fires only on a follow-up
+    # fragment with a resolvable referent — and ``raw`` keeps the
+    # user's original wording.
+    try:
+        from .semantic_intent import resolve_follow_up
+
+        _rewritten = resolve_follow_up(t, ctx)
+    except Exception:
+        _rewritten = None
+    if _rewritten:
+        t = _rewritten
     references = _find_references(t)
     interval = _parse_interval_seconds(t)
     condition = _parse_condition(t)
@@ -1460,6 +1712,33 @@ def build_objective(
             )
         return obj
     _semantic_unavailable = False
+    # Stream 4 (B4): the feature layer settles the ambiguous middle
+    # WITHOUT a model call — but only when NO deterministic family
+    # fired. With >= 2 families the instruction is a compound and
+    # the model path below still owns it (a confident monitor score
+    # must never silently drop the schedule half of "monitor X and
+    # schedule a summary"). A confident feature result returns here
+    # with source="semantic", so dispatch treats it exactly like a
+    # model classification. A non-confident result falls through to
+    # the model path, and its clarifying question rides on the
+    # honest fallback below.
+    _feature = None
+    if len(families) == 0:
+        try:
+            from .semantic_intent import classify_features
+
+            _feature = classify_features(t, context=ctx)
+        except Exception:
+            _feature = None
+        if _feature is not None and _feature.confident:
+            logger.info(
+                "SEMANTIC_FEATURE_ROUTE task_id=%s family=%s intent=%s confidence=%.2f",
+                task_id, _feature.family, _feature.canonical_intent,
+                _feature.confidence,
+            )
+            return _objective_from_feature(
+                raw, t, _feature, references=references, secondary=secondary
+            )
     if semantic_classifier is not None:
         try:
             semantic = classify_semantic(t, semantic_classifier)
@@ -1520,6 +1799,12 @@ def build_objective(
         semantic_failed=semantic_classifier is not None
         and not _semantic_unavailable,
         semantic_unavailable=_semantic_unavailable,
+        # Stream 4 (B4): when the feature layer could not settle the
+        # instruction, its clarifying question rides on the fallback
+        # so the caller can ask it instead of guessing.
+        clarification_question=(
+            _feature.clarification_question if _feature is not None else None
+        ),
     )
 
 
@@ -1708,6 +1993,13 @@ def _build_deterministic(
     # tell me when it drops").
     if product and condition is not None and condition.get("kind") == "percent_discount" and notify:
         return _monitor_objective("monitor_product")
+    # Stream D (§8): the same shape with an absolute threshold —
+    # "tell me when X drops below ₹Y", "ping me if X … for less
+    # than ₹Y". This mirrors the percent_discount branch above and
+    # the matching rule in _monitor_intent (the gate); the two must
+    # stay in sync or the DETERMINISTIC_MISMATCH tripwire fires.
+    if product and condition is not None and condition.get("kind") == "absolute_price" and notify:
+        return _monitor_objective("monitor_product")
 
     # 7. Email polling — ONLY when the object is email/inbox polling
     # (email noun present, no product/website/price noun). A bare
@@ -1774,6 +2066,36 @@ def _build_deterministic(
     # 10. Export of existing work (no new topic): an artifact request.
     if _EXPORT_RE.search(t) and not _RESEARCH_WORD_RE.search(t):
         return _make_objective(raw, "artifact_request", references=references, target_url=target_url)
+
+    # 10.5. One-off price check (Stream B): "check the price of X" /
+    # "what is the price of X" is an immediate read — it creates no
+    # watch, no scheduled job and no artifact (the handler in
+    # continuous_monitoring_companion answers in-chat from a single
+    # HTTP/browser read). The guard above excludes every watch
+    # signal, so this branch can never mint a watch or a job.
+    if _price_check_fires(
+        t,
+        product=product,
+        target_url=target_url,
+        has_price=has_price,
+        interval=interval,
+        condition=condition,
+    ):
+        entities: dict[str, Any] = {}
+        if product:
+            entities["product"] = product
+            brand = _detect_brand(product)
+            if brand:
+                entities["brand"] = brand
+        query = _extract_search_query(t)
+        if query:
+            entities["query"] = query
+        return _make_objective(
+            raw, "price_check",
+            entities=entities,
+            references=references,
+            target_url=target_url,
+        )
 
     # 11. Simple search: a search verb + a query, with no research /
     # deliverable / compare / monitor signals. This is the Failure B

@@ -10,10 +10,52 @@ export interface CompanionSnapshot {
 
 export const trustedCompanionEvent = (event: Event): boolean => event.isTrusted === true;
 
+// Dashboard URL (M6): the drawer copy names the CONFIGURED dashboard,
+// never a hardcoded host/port. background.ts owns the same storage key
+// and default (it opens the dashboard); this module only reads them.
+// Until the async storage read resolves (or where chrome.storage is
+// unavailable, e.g. tests), the copy falls back to the generic phrase
+// "your dashboard" — which contains no host at all.
+export const DASHBOARD_URL_STORAGE_KEY = "privagentDashboardUrl";
+export const DEFAULT_DASHBOARD_URL = "http://localhost:5173/agent.html#agent-workspace";
+
+function dashboardOriginOf(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+  } catch { /* not a URL — fall through */ }
+  return null;
+}
+
+let dashboardOrigin: string | null = null;
+
+/** Phrase the drawer copy uses for the dashboard, e.g. "your dashboard
+ *  at http://localhost:5173" once configured, or "your dashboard". */
+export function dashboardPhrase(): string {
+  return dashboardOrigin ? `your dashboard at ${dashboardOrigin}` : "your dashboard";
+}
+
+/** Test hook: pin the dashboard origin the copy names (null = generic). */
+export function setDashboardOriginForTests(url: string | null): void {
+  dashboardOrigin = url ? dashboardOriginOf(url) : null;
+}
+
+void (async () => {
+  try {
+    const store = (globalThis as any).chrome?.storage?.local;
+    if (!store) return;
+    const value = await store.get(DASHBOARD_URL_STORAGE_KEY);
+    const raw = value?.[DASHBOARD_URL_STORAGE_KEY];
+    dashboardOrigin = (typeof raw === "string" && raw.trim())
+      ? dashboardOriginOf(raw.trim())
+      : dashboardOriginOf(DEFAULT_DASHBOARD_URL);
+  } catch { /* keep the generic phrase */ }
+})();
+
 export const COMPANION_THOUGHTS = [
   "Standing by! Tell me what to find, compare, or watch next.",
   "Tracking prices and deals across stores. Let me know what you want to check!",
-  "Continuous monitoring is active on your dashboard (http://localhost:5173).",
+  "Continuous monitoring is active on {dashboard}.",
   "Ready to research, browse, or keep watch on your inbox in the background.",
   "Surfing securely with fail-closed privacy. No credentials ever leave your browser.",
   "Here to help! Compare prices, summarize this page, or dispatch emails directly.",
@@ -21,7 +63,8 @@ export const COMPANION_THOUGHTS = [
 ];
 
 export function getRandomCompanionThought(): string {
-  return COMPANION_THOUGHTS[Math.floor(Math.random() * COMPANION_THOUGHTS.length)];
+  const thought = COMPANION_THOUGHTS[Math.floor(Math.random() * COMPANION_THOUGHTS.length)];
+  return thought.replace("{dashboard}", dashboardPhrase());
 }
 
 // Backward-compatible alias
@@ -96,7 +139,7 @@ export function createDrawer(root: ShadowRoot, send: (message: object) => void) 
         banterTextEl.textContent = `"Searching and comparing prices across retailers... 🛍️"`;
         send({ type: "COMPANION_DIRECTIVE", directive: `Find and compare prices for products on ${window.location.hostname}` });
       } else if (chip === "monitor") {
-        banterTextEl.textContent = `"Setting up continuous price tracking on your dashboard at localhost:5173... 🎯"`;
+        banterTextEl.textContent = `"Setting up continuous price tracking on ${dashboardPhrase()}... 🎯"`;
         send({ type: "COMPANION_DIRECTIVE", directive: `Continuously monitor this product price and notify me if it drops` });
       } else if (chip === "inbox") {
         banterTextEl.textContent = `"Checking your connected mail account and calendar... 📬"`;
@@ -121,10 +164,10 @@ export function createDrawer(root: ShadowRoot, send: (message: object) => void) 
     if (qLower.includes("hi") || qLower.includes("hello") || qLower.includes("hey")) {
       banterTextEl.textContent = `"Hey buddy! Long time no see! What can I help you explore or check today?"`;
     } else if (qLower.includes("monitor") || qLower.includes("watch")) {
-      banterTextEl.textContent = `"Setting up continuous monitoring on your dashboard at localhost:5173..."`;
+      banterTextEl.textContent = `"Setting up continuous monitoring on ${dashboardPhrase()}..."`;
       send({ type: "COMPANION_DIRECTIVE", directive: query });
     } else if (qLower.includes("who are you") || qLower.includes("what can you do")) {
-      banterTextEl.textContent = `"I'm PrivAgent — your privacy-preserving AI web co-pilot! I browse sites, compare store prices, monitor inboxes, and keep watch on localhost:5173."`;
+      banterTextEl.textContent = `"I'm PrivAgent — your privacy-preserving AI web co-pilot! I browse sites, compare store prices, monitor inboxes, and keep watch on ${dashboardPhrase()}."`;
     } else {
       banterTextEl.textContent = `"On it! Let's handle: '${query.slice(0, 50)}...' Opening dashboard to track progress!"`;
       send({ type: "COMPANION_DIRECTIVE", directive: query });

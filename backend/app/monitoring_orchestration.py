@@ -210,8 +210,25 @@ def parse_interval(text: str) -> IntervalSpec | None:
 # "deadline" is not a watch condition at all: it routes to a scheduled
 # reminder, and resolve_condition says so instead of inventing a price
 # condition for it.
+# Stream A (§1): the generalized kinds. "availability" / "stock"
+# watches stock (new "availability" detector condition);
+# "website_change" / "content_change" / "results_change" watch page
+# content (stored "text_change"); "release" / "new_release" watches
+# for a new version token (new "release" detector condition). The
+# stored vocabulary is the detector's — see
+# app.monitoring_spec.resolve_spec_condition, which is the ONE
+# translation layer this function delegates to (Stream 2 / B2):
+# the mapping lives in exactly one place, so the two can never
+# drift. Canonical stored kinds live in
+# app.monitoring_spec.CANONICAL_CONDITION_TYPES; the agreement test
+# (tests/test_b2_b9_conditions.py) pins the delegation, including
+# "daily_price" and the "compound" wrapper below.
 _CONDITION_KINDS = ("percent_discount", "absolute_price", "price_change",
-                    "availability", "new_listing", "deadline")
+                    "daily_price",
+                    "availability", "stock", "website_change",
+                    "content_change", "results_change", "new_listing",
+                    "release", "new_release", "deadline", "email_event",
+                    "compound")
 
 
 def resolve_condition(condition: dict | None) -> tuple[str, dict] | None:
@@ -221,39 +238,61 @@ def resolve_condition(condition: dict | None) -> tuple[str, dict] | None:
     not guess). Raises ValueError on an unknown kind or an
     operator the stored schema cannot represent — a condition the
     schema cannot hold must fail loudly, never become a different
-    condition.
+    condition. Stream 2 / B2: this delegates to
+    :func:`app.monitoring_spec.resolve_spec_condition`, the single
+    translation layer — the mapping is implemented once, here it
+    is only re-exposed for the pipeline's entry point.
+    ``SpecValidationError`` is a ``ValueError`` subclass, so
+    callers catching ``ValueError`` are unaffected; its ``route``
+    attribute names where a deadline / email-event request belongs.
     """
     if not condition:
         return None
-    kind = str(condition.get("kind") or "").strip()
-    value = condition.get("value")
-    operator = str(condition.get("operator") or "").strip().lower()
-    if kind == "percent_discount":
-        if value is None:
-            raise ValueError("percent_discount condition needs a percent value")
-        return "price_drop", {"min_percent": float(value)}
-    if kind == "absolute_price":
-        if value is None:
-            raise ValueError("absolute_price condition needs a price value")
-        if operator and operator not in ("below", "<", "<=", "under"):
-            raise ValueError(
-                f"absolute_price with operator {operator!r} cannot be stored: "
-                "this schema only watches for the price falling below a threshold")
-        return "below_price", {"threshold": float(value)}
-    if kind == "price_change":
-        return "price_drop", {"min_percent": 0}
-    if kind == "availability":
-        keyword = str(value or "").strip()
-        if keyword:
-            return "regex", {"pattern": re.escape(keyword)}
-        return "text_change", {}
-    if kind == "new_listing":
-        return "new_listings", {}
-    if kind == "deadline":
-        raise ValueError(
-            "deadline is not a watch condition: it needs a scheduled reminder, "
-            "not a price/availability watch")
-    raise ValueError(f"unknown condition kind {kind!r} (known: {', '.join(_CONDITION_KINDS)})")
+    from .monitoring_spec import resolve_spec_condition
+
+    return resolve_spec_condition(condition)
+
+
+def _describe_condition(condition_type: str, condition_params: dict,
+                        objective_condition: dict | None) -> str:
+    """Human-readable condition for the watch confirmation message.
+
+    A compound (B9) is described leg by leg ("back in stock and
+    price below ₹30000") so the user can see BOTH conditions were
+    kept, not just the one the watch was classified under. Atomic
+    conditions keep the existing short form.
+    """
+    if condition_type != "compound":
+        return condition_type.replace("_", " ")
+    legs = (objective_condition or {}).get("conditions") or []
+    parts: list[str] = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            continue
+        leg_kind = str(leg.get("kind") or "")
+        leg_value = leg.get("value")
+        if leg_kind in ("availability", "stock"):
+            parts.append("back in stock")
+        elif leg_kind == "absolute_price":
+            parts.append(f"price below ₹{float(leg_value):g}"
+                         if leg_value is not None else "price below a threshold")
+        elif leg_kind == "percent_discount":
+            parts.append(f"price drops by {float(leg_value):g}%"
+                         if leg_value is not None else "price drops")
+        elif leg_kind == "price_change":
+            parts.append("the price changes")
+        elif leg_kind in ("website_change", "content_change", "results_change"):
+            parts.append("the page content changes")
+        elif leg_kind == "new_listing":
+            parts.append("new listings appear")
+        elif leg_kind in ("release", "new_release"):
+            parts.append("a new release appears")
+        elif leg_kind == "daily_price":
+            parts.append("every day")
+        else:
+            parts.append(leg_kind.replace("_", " ") or "a change")
+    joiner = " and " if str(condition_params.get("operator") or "") == "and" else " or "
+    return joiner.join(parts) if parts else "compound"
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +378,6 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
     """
     from .change_detector import validate_monitor_url
     from .continuous_monitoring_companion import upsert_monitor_mission
-    from .monitor_check import fetch_observation
     from .change_detector import evaluate_observation
 
     intent = _objective_intent(objective) or "monitor_product"
@@ -412,7 +450,7 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
     else:
         interval_seconds = max(60, int(interval_seconds))
         result.step("schedule_recurring_observations", True, f"every {interval_seconds}s")
-    watch_title = product if condition_type in ("text_change", "regex") else f"Price Watch: {product}"
+    watch_title = product if condition_type in ("text_change", "regex", "availability", "release") else f"Price Watch: {product}"
 
     # 6. Create the persistent monitoring mission (shared core with
     # the NL handler — one creation path, not two).
@@ -428,6 +466,65 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
     result.step("create_persistent_mission", True,
                 f"{upsert['outcome']} mission {mission_id}")
     result.evidence["watch_id"] = mission_id
+    # B2/B9: upsert's same-settings comparison only looks at the
+    # threshold (below_price) / min_percent (price_drop) — a
+    # follow-up that changes a compound leg (or any condition the
+    # comparison ignores) returns "existing" with the OLD
+    # condition still stored. Reconcile the stored row against
+    # the resolved condition here, through the lifecycle modify
+    # path (which also keeps spec_json in sync), so changing one
+    # leg lands and the other legs are preserved. Display
+    # metadata (target / stock_alert) is not part of the
+    # condition and is ignored by the comparison.
+    try:
+        from .monitoring_spec import (
+            apply_lifecycle_action, normalize_stored_condition,
+        )
+
+        _stored_row = _read_watch(mission_id, db_path=db_path)
+        if _stored_row is not None:
+            _s_type, _s_params = normalize_stored_condition(
+                _stored_row.get("condition_type"),
+                json.loads(_stored_row.get("condition_params") or "{}"))
+            _s_params = {k: v for k, v in _s_params.items()
+                         if k not in ("target", "stock_alert")}
+            if _s_type != condition_type or _s_params != condition_params:
+                apply_lifecycle_action(
+                    mission_id, "modify",
+                    condition=dict(_field(objective, "condition", None) or {}),
+                    db_path=db_path)
+    except Exception:
+        pass
+    # Stream A (§1/§5): persist the structured spec on the row so
+    # the watch is a typed objective (kind / extraction / condition
+    # / interval / baseline / verification / notification), not
+    # just a price-shaped row. Best-effort: a spec-persistence
+    # failure must never fail a watch that was created correctly.
+    try:
+        from .monitoring_spec import (
+            MonitorSpec, _kind_for_objective, extraction_fields_for_condition,
+            persist_spec,
+        )
+
+        _kind = _kind_for_objective(objective)
+        _spec = MonitorSpec(
+            kind=_kind,
+            title=watch_title,
+            target_url=url,
+            extraction={"fields": extraction_fields_for_condition(
+                _field(objective, "condition", None))},
+            condition=dict(_field(objective, "condition", None) or {}),
+            stored_condition_type=condition_type,
+            stored_condition_params={**condition_params, "target": product},
+            interval_seconds=interval_seconds,
+            baseline={"status": "pending"},
+            verification={"identity_match": True} if condition_type in (
+                "price_drop", "below_price", "daily_price") else {},
+            notification={"chat_id": chat, "channel": "chat"},
+        )
+        persist_spec(mission_id, _spec, db_path=db_path)
+    except Exception:
+        pass
     result.evidence["expected"] = {
         "product": product, "target_url": url,
         "interval_seconds": interval_seconds,
@@ -441,7 +538,13 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
     # baseline_pending — never a claimed baseline.
     baseline: dict | None = None
     try:
-        observation = await asyncio.to_thread(fetch_observation, url)
+        # Browser fall-through: a page the HTTP read cannot fetch
+        # (503, JS-rendered) is rendered in headless Chromium
+        # instead of leaving the baseline pending.
+        from .monitor_check import fetch_observation_with_browser_fallback
+
+        observation = await asyncio.to_thread(
+            fetch_observation_with_browser_fallback, url)
         page_name = (observation.get("product_name") or "").strip()
         if page_name and product.lower() not in page_name.lower() \
                 and page_name.lower() not in product.lower():
@@ -454,6 +557,16 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
                 f"Say 'watch {page_name}' to watch the product this page actually sells.",
             ]
             result.baseline = {"status": "baseline_pending", "reason": "identity mismatch"}
+            # Stream A (§5): a blocked baseline is stored state, not
+            # just a reply — the watch must show "blocked" until the
+            # target is corrected, never "active with a baseline".
+            try:
+                from .monitoring_spec import set_baseline_status
+
+                set_baseline_status(mission_id, "blocked",
+                                    reason="identity mismatch", db_path=db_path)
+            except Exception:
+                pass
             return result
         event = await asyncio.to_thread(
             evaluate_observation, mission_id, observation, db_path=db_path)
@@ -469,9 +582,26 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
         }
         result.step("extract_price_baseline", True,
                     f"baseline price {price} ({price_info.get('source') or 'no structured price'})")
+        # Stream A (§5): a real observation was stored — the
+        # baseline is verified, stored on the row.
+        try:
+            from .monitoring_spec import mark_baseline_verified
+
+            mark_baseline_verified(mission_id, db_path=db_path)
+        except Exception:
+            pass
     except Exception as exc:  # noqa: BLE001 — baseline failure is pending, not fatal
         baseline = {"status": "baseline_pending", "reason": str(exc)}
         result.step("extract_price_baseline", False, f"baseline pending: {exc}")
+        # Stream A (§5): the initial observation failed — store
+        # pending_baseline (with the reason as the last failure) so
+        # the watch never pretends to be fully operational.
+        try:
+            from .monitoring_spec import mark_baseline_pending
+
+            mark_baseline_pending(mission_id, reason=str(exc), db_path=db_path)
+        except Exception:
+            pass
     result.baseline = baseline
     result.evidence["baseline"] = baseline
 
@@ -492,7 +622,7 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
             price_note = f" Current price ₹{baseline['price']:g}."
         result.message = (
             f"Watch active for **{product}** — checking every {interval_seconds // 60} minute(s), "
-            f"alerting on {condition_type.replace('_', ' ')}.{price_note}{base_note} "
+            f"alerting when {_describe_condition(condition_type, condition_params, _field(objective, 'condition', None))}.{price_note}{base_note} "
             f"Watch ID: `{mission_id}`."
         )
         result.step("verify_creation_baseline", True, verdict.reason)
@@ -527,6 +657,27 @@ async def _orchestrate_new_listings(objective: Any, context: Any, product: str,
     mission_id = marker.group(1)
     result.mission_id = mission_id
     result.step("create_persistent_mission", True, f"created mission {mission_id}")
+    # Stream A (§1/§5): persist the listings spec and the honest
+    # pending baseline (the first listing scan runs on the next
+    # tick) — best-effort, never fatal to the watch.
+    try:
+        from .monitoring_spec import (
+            MonitorSpec, mark_baseline_pending, persist_spec,
+        )
+
+        persist_spec(mission_id, MonitorSpec(
+            kind="listings", title=product, target_url=url,
+            extraction={"fields": ["elements", "text"]},
+            condition={"kind": "new_listing", "value": True, "operator": "=="},
+            stored_condition_type="new_listings",
+            stored_condition_params={},
+            interval_seconds=3600,
+            baseline={"status": "pending"},
+            notification={"chat_id": chat_id, "channel": "chat"},
+        ), db_path=db_path)
+        mark_baseline_pending(mission_id, db_path=db_path)
+    except Exception:
+        pass
     row = _read_watch(mission_id, db_path=db_path)
     if row and row.get("status") == "active":
         result.state = "completed"
@@ -630,7 +781,8 @@ def orchestrate_schedule(objective: Any, *, chat_id: str | None = None,
         result.next_actions = ["Reply with the schedule, e.g. 'every hour' or 'daily at 9am'."]
         return result
     try:
-        job = create_job(instruction, spec.as_schedule_string(), db_path=db_path)
+        job = create_job(instruction, spec.as_schedule_string(),
+                         conversation_id=chat_id, db_path=db_path)
     except ValueError as exc:
         result.state = "failed"
         result.message = str(exc)

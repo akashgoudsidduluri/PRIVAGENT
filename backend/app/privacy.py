@@ -70,7 +70,13 @@ def classify_sensitivity(value: str, key: str = "") -> Sensitivity:
 
 
 def scrub_persistent(value: Any, key: str = "", depth: int = 0) -> Any:
-    """Fail closed for known sensitive fields and redact PII in episodic records."""
+    """Fail closed for known sensitive fields and redact PII in episodic records.
+
+    Stream C: also masks bare 6-digit runs (OTP/PIN-shaped, R5-02)
+    OUTSIDE URLs — a bare OTP in a task message, a chat reply, or a
+    working-context label must not persist plaintext. URLs are held
+    out first so a 6-digit order/product id in a path still works.
+    """
     if depth > 15:
         raise ValueError("persistent payload nesting exceeds privacy limit")
     if _PRIVATE_KEY.search(key):
@@ -80,10 +86,25 @@ def scrub_persistent(value: Any, key: str = "", depth: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         return [scrub_persistent(item, key, depth + 1) for item in value[:1000]]
     if isinstance(value, str):
-        return _PII_VALUE.sub(REDACTED, _redact_text(redact_text_urls(value), 100_000))
+        return _redact_bare_otp_outside_urls(
+            _PII_VALUE.sub(REDACTED, _redact_text(redact_text_urls(value), 100_000))
+        )
     if value is None or isinstance(value, (int, float, bool)):
         return value
     raise ValueError("unsupported persistent payload type")
+
+
+def _redact_bare_otp_outside_urls(text: str) -> str:
+    """Mask standalone 6-digit runs, leaving URLs untouched."""
+    if not text:
+        return text
+    parts = URL_IN_TEXT_RE.split(text)
+    urls = URL_IN_TEXT_RE.findall(text)
+    out = [_redact_bare_otp_codes(p) for p in parts]
+    result = out[0]
+    for url, piece in zip(urls, out[1:]):
+        result += url + piece
+    return result
 
 SENSITIVE_INPUT_TYPES = {"password", "hidden"}
 SENSITIVE_NAME_PATTERNS = re.compile(
@@ -153,6 +174,17 @@ PATTERNS = {
     "sensitive_kv": re.compile(
         r"(?i)\b((?:session|auth|access|refresh|id|user|csrf|xsrf)_?token|client_?secret|api_?key|password|passwd|secret)\s*(?:[:=]|\bis\b)\s*([a-zA-Z0-9_\-\.]{8,})"
     ),
+    # Stream C: Aadhaar in its spaced/dashed form (4-4-4 with a
+    # separator) was missing from PATTERNS. The CONTINUOUS 12-digit
+    # form is deliberately NOT here: it also matches a UUID tail
+    # ("...-426614174000") and pure-digit order IDs, which
+    # test_benign_long_values_survive requires to survive. (Email
+    # bodies keep the continuous form in email_intelligence/privacy —
+    # a 12-digit run in mail is far more likely an Aadhaar/account
+    # number than a UUID tail.)
+    "aadhaar": re.compile(r"\b\d{4}[\s\-]\d{4}[\s\-]\d{4}\b"),
+    # Continuous 15-16 digit card number (no spaces/dashes).
+    "card_continuous": re.compile(r"\b\d{15,16}\b"),
     # Labelled secret with a bare space separator ("Password
     # hunter2-9x7q"). sensitive_kv needs ":" / "=" / "is" between the
     # label and the value, so a space-separated token slipped through
