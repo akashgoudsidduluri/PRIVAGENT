@@ -1207,7 +1207,8 @@ async function doNavigate(action: Extract<BrowserAction, { type: "navigate" }>, 
     else if (p.direction === "forward") { await chrome.tabs.goForward(existing); }
     else { await chrome.tabs.reload(existing); }
     const url = await waitForStable(existing, action.timeoutMs);
-    return { ok: true, observation: await observe(existing), evidence: url };
+    const obs = await observe(existing);
+    return { ok: true, observation: obs, evidence: obs.url || url };
   }
 
   if (!p.url) {
@@ -1220,7 +1221,10 @@ async function doNavigate(action: Extract<BrowserAction, { type: "navigate" }>, 
   throwIfAborted(signal);
   await chrome.tabs.update(existing, { url: p.url });
   const url = await waitForStable(existing, action.timeoutMs, p.url);
-  return { ok: true, observation: await observe(existing), evidence: url };
+  const obs = await observe(existing);
+  // Use the final observed tab URL so HTTP redirects (e.g. /releases/latest
+  // -> /releases/tag/...) are recorded as evidence instead of the initial URL.
+  return { ok: true, observation: obs, evidence: obs.url || url };
 }
 
 async function ensureTabActive(tabId: number, signal?: AbortSignal): Promise<void> {
@@ -2441,22 +2445,44 @@ async function waitForStable(tabId: number, timeoutMs: number, expectedUrl?: str
   const budget = Math.max(200, Math.min(timeoutMs, 8000));
   const initial = await chrome.tabs.get(tabId).catch(() => null);
   const initialUrl = initial?.url ?? "";
+  const expectingNewUrl = Boolean(expectedUrl && !samePageUrl(initialUrl, expectedUrl));
+  let sawNavStart = !expectingNewUrl && initial?.status === "loading";
 
   // 1. Wait for the navigation to actually begin. chrome.tabs.get can still
   // report the previous document as "complete" right after tabs.update().
-  for (let i = 0; i < 12 && Date.now() - start < 600; i++) {
+  const startWaitMs = Math.min(budget, expectingNewUrl ? 2000 : 600);
+  for (let i = 0; i < 40 && Date.now() - start < startWaitMs; i++) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) break;
-    if (tab.status === "loading") break;
-    if (expectedUrl ? samePageUrl(tab.url ?? "", expectedUrl) : tab.url !== initialUrl) break;
+    if (tab.status === "loading") {
+      sawNavStart = true;
+      break;
+    }
+    if (expectedUrl ? samePageUrl(tab.url ?? "", expectedUrl) : tab.url !== initialUrl) {
+      sawNavStart = true;
+      break;
+    }
+    if (expectingNewUrl && tab.url && tab.url !== initialUrl) {
+      sawNavStart = true;
+      break;
+    }
     await sleep(50);
   }
 
   // 2. Wait for the network load to complete or DOM to become interactive.
+  // When navigating to a new URL, never exit early on the pre-navigation
+  // document still being "complete" before the new URL or loading state shows.
   while (Date.now() - start < budget) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (tab?.status === "complete" && tab.url) break;
-    if (Date.now() - start >= 400) {
+    if (tab?.status === "loading") sawNavStart = true;
+    const urlChanged = Boolean(tab?.url && tab.url !== initialUrl);
+    if (urlChanged) sawNavStart = true;
+    // While tab.status === "loading" on the old URL before commit,
+    // document.readyState inside pageStatus still reflects the previous
+    // page. Require urlChanged before exiting Loop 2 when expecting a new URL.
+    const navCommitted = !expectingNewUrl || urlChanged;
+    if (navCommitted && tab?.status === "complete" && tab.url) break;
+    if (navCommitted && Date.now() - start >= 400) {
       const status = await pageStatus(tabId);
       if (status && status.ready && status.interactiveCount >= 3) break;
     }

@@ -834,7 +834,7 @@ function updateStepsCount(count: number): void {
   renderStepBudget();
 }
 
-function addStepItem(message: string, stepNum?: number): void {
+function addStepItem(message: string, stepNum?: number, status?: string, resultOk?: boolean): void {
   if (!stepsList) return;
   const placeholder = stepsList.querySelector(".agent-step-placeholder");
   if (placeholder) placeholder.remove();
@@ -858,11 +858,33 @@ function addStepItem(message: string, stepNum?: number): void {
   }
 
   const eventKey = `${stepNum ?? "status"}:${displayMessage}`;
-  if (Array.from(stepsList.children).some(node => (node as HTMLElement).dataset.eventKey === eventKey)) return;
+  const isTransient = /^thinking\.{0,3}$/i.test(displayMessage);
+  const isFailed =
+    !isTransient &&
+    (status === "failed" ||
+      resultOk === false ||
+      /\b(?:failed|timed out|exceeded \d+ms)\b/i.test(displayMessage));
+
+  const existingMatching = Array.from(stepsList.children).find(
+    node => (node as HTMLElement).dataset.eventKey === eventKey,
+  ) as HTMLElement | undefined;
+  if (existingMatching) {
+    // Authoritative step polling (/api/task/{id}) may arrive after a WS frame
+    // and reveal that the step actually failed; sync its visual badge & status.
+    if (isFailed && !existingMatching.classList.contains("agent-step-item--failed")) {
+      existingMatching.className = "agent-step-item agent-step-item--failed";
+      const iconEl = existingMatching.querySelector(".agent-step-item__icon");
+      if (iconEl) iconEl.textContent = "✗";
+      const metaEl = existingMatching.querySelector(".agent-step-item__detail-meta");
+      if (metaEl) {
+        metaEl.textContent = `${typeof stepNum === "number" && stepNum > 0 ? `Step ${stepNum} · ` : ""}Failed`;
+      }
+    }
+    return;
+  }
 
   // "Thinking..." is a live status, not a completed step. It is removed when
   // the turn reaches a terminal state so it never looks stuck in the timeline.
-  const isTransient = /^thinking\.{0,3}$/i.test(displayMessage);
   if (isTransient) {
     stepsList.querySelectorAll('li[data-transient="true"]').forEach(el => el.remove());
   }
@@ -880,7 +902,9 @@ function addStepItem(message: string, stepNum?: number): void {
   const li = document.createElement("li");
   li.className = isTransient
     ? "agent-step-item agent-step-item--thinking"
-    : "agent-step-item agent-step-item--completed";
+    : isFailed
+      ? "agent-step-item agent-step-item--failed"
+      : "agent-step-item agent-step-item--completed";
   li.dataset.eventKey = eventKey;
   if (isTransient) li.dataset.transient = "true";
   if (typeof stepNum === "number" && stepNum > 0) li.dataset.stepNum = String(stepNum);
@@ -889,11 +913,11 @@ function addStepItem(message: string, stepNum?: number): void {
   // can see at a glance the agent is still working. The row's
   // textContent is still "Thinking..." and the dedup above keeps
   // working. Completed steps carry --completed so the stepper node
-  // renders a forest-sage checkmark. Inlined (not a pre-built
-  // string) so the innerHTML guard can see the escaping at the
-  // assignment site.
+  // renders a forest-sage checkmark; failed steps carry --failed and ✗.
+  // Inlined (not a pre-built string) so the innerHTML guard can see the
+  // escaping at the assignment site.
   //
-  // Completed steps are expandable: the row is a button (chevron +
+  // Completed/failed steps are expandable: the row is a button (chevron +
   // text) and clicking it opens a detail panel with the step number,
   // the full message, and a Copy button — the step stream is no
   // longer a static log the user can only read. The Thinking row
@@ -904,14 +928,14 @@ function addStepItem(message: string, stepNum?: number): void {
     <span class="agent-step-item__text"><span class="thinking-label">Sanitizing DOM locally…</span><span class="thinking-pulse" aria-hidden="true"></span></span>
   `
     : `
-    <span class="agent-step-item__icon">✓</span>
+    <span class="agent-step-item__icon">${isFailed ? "✗" : "✓"}</span>
     <div class="agent-step-item__main">
       <button type="button" class="agent-step-item__toggle" aria-expanded="false">
         <span class="agent-step-item__chevron" aria-hidden="true">›</span>
         <span class="agent-step-item__text">${linkify(displayMessage)}</span>
       </button>
       <div class="agent-step-item__detail" hidden>
-        <div class="agent-step-item__detail-meta">${typeof stepNum === "number" && stepNum > 0 ? `Step ${escapeHtml(String(stepNum))} · ` : ""}Completed</div>
+        <div class="agent-step-item__detail-meta">${typeof stepNum === "number" && stepNum > 0 ? `Step ${escapeHtml(String(stepNum))} · ` : ""}${isFailed ? "Failed" : "Completed"}</div>
         <div class="agent-step-item__detail-text">${escapeHtml(displayMessage)}</div>
         <button type="button" class="agent-step-item__copy" data-copy-step>Copy step</button>
       </div>
@@ -1228,7 +1252,7 @@ async function syncActiveTask(taskId: string): Promise<boolean> {
     if (Array.isArray(t.steps) && t.steps.length > 0) {
       t.steps.forEach(st => {
         if (st && st.message) {
-          addStepItem(st.message, st.stepNum);
+          addStepItem(st.message, st.stepNum, st.status, st.result_ok);
         }
       });
     }
@@ -1664,7 +1688,7 @@ async function selectChat(chatId: string): Promise<void> {
         if (Array.isArray(msg.steps) && msg.steps.length > 0) {
           msg.steps.forEach(st => {
             if (st && st.message) {
-              addStepItem(st.message, st.stepNum);
+              addStepItem(st.message, st.stepNum, st.status, st.result_ok);
               if (typeof st.stepNum === "number") {
                 calculatedSteps = Math.max(calculatedSteps, st.stepNum);
               }
@@ -1770,7 +1794,7 @@ async function selectChat(chatId: string): Promise<void> {
       if (Array.isArray(act.steps) && act.steps.length > 0) {
         act.steps.forEach(st => {
           if (st && st.message) {
-            addStepItem(st.message, st.stepNum);
+            addStepItem(st.message, st.stepNum, st.status, st.result_ok);
           }
         });
       }
@@ -2273,6 +2297,8 @@ function connectWebSocket(): void {
           plannerMs?: number | null;
           observeMs?: number | null;
           actMs?: number | null;
+          stepStatus?: string | null;
+          stepResultOk?: boolean | null;
           intent?: string;
           isBrowserTask?: boolean;
           sessionId?: string | null;
@@ -2368,7 +2394,7 @@ function connectWebSocket(): void {
       }
 
       setTaskState(p.taskState);
-      addStepItem(p.message, p.stepsDone);
+      addStepItem(p.message, p.stepsDone, p.stepStatus ?? undefined, p.stepResultOk ?? undefined);
       updateVisualFrame(p.screenshot, p.message, p.taskState);
       if (telPlannerLatency && typeof p.plannerMs === "number") {
         telPlannerLatency.textContent = `${(p.plannerMs / 1000).toFixed(1)}s`;

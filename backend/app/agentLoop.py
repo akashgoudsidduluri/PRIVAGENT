@@ -610,6 +610,39 @@ def _record_results_page_as_research_source(
             )
         _result = harvest_page_evidence(url, title, text, _pkg)
         if _result and getattr(_result, "status", None) in ("success", "duplicate"):
+            # Directly-visited official pages (e.g. GitHub repo/release views)
+            # may put key metrics on short multi-line badges (<30 chars/line)
+            # that extract_evidence_snippets skips; anchor one sanitized excerpt
+            # on the verified source so Stage 3 traceability reflects the DOM read.
+            if (
+                _result.status == "success"
+                and getattr(_result, "source_id", None)
+                and not _pkg.evidence
+                and text
+                and len(text.strip()) >= 30
+            ):
+                from .research.collector import sanitize_snippet, classify_claim_type
+                from .research.models import EvidenceItem, ResearchClaim, EvidenceClassification
+                clean_excerpt = sanitize_snippet(text[:500])[:240]
+                if len(clean_excerpt) >= 30:
+                    ev_id = f"ev_{len(_pkg.evidence) + 1:03d}"
+                    _pkg.add_evidence(EvidenceItem(
+                        evidence_id=ev_id,
+                        source_id=_result.source_id,
+                        quote=clean_excerpt,
+                        context=sanitize_snippet(title or url)[:150],
+                        confidence=0.8,
+                    ))
+                    clm_id = f"clm_{len(_pkg.claims) + 1:03d}"
+                    c_type = classify_claim_type(clean_excerpt)
+                    _pkg.add_claim(ResearchClaim(
+                        claim_id=clm_id,
+                        statement=clean_excerpt,
+                        claim_type=c_type,
+                        classification=EvidenceClassification.SINGLE_SOURCE,
+                        primary_source_id=_result.source_id,
+                        evidence_item_ids=[ev_id],
+                    ))
             working_memory["research_knowledge_package"] = _pkg.to_dict()
             return True
         # harvest_page_evidence returns "search_results"/"inaccessible"/
@@ -1089,6 +1122,13 @@ async def _run_loop(
             ).to_dict()
         except Exception:
             pass
+    _track_research_evidence = bool(working_memory.get("is_research"))
+    if not _track_research_evidence:
+        try:
+            from .completion_verifier import classify_instruction_type
+            _track_research_evidence = classify_instruction_type(instruction) == "RESEARCH"
+        except Exception:
+            _track_research_evidence = False
     steps_done = len(history)
     invalid_plans = 0
     start = time.monotonic()
@@ -1149,19 +1189,24 @@ async def _run_loop(
     oscillation_pair: Optional[frozenset] = None
     last_site_name: Optional[str] = None
 
-    def progress(msg: str, screenshot: Optional[str] = None, observation: Any = None) -> None:
+    def progress(msg: str, screenshot: Optional[str] = None, observation: Any = None,
+                 status: Optional[str] = None, result_ok: Optional[bool] = None) -> None:
         if not on_progress:
             return
         try:
-            on_progress(steps_done, msg, screenshot=screenshot, observation=observation)
+            on_progress(steps_done, msg, screenshot=screenshot, observation=observation,
+                        status=status, result_ok=result_ok)
         except TypeError:
             try:
-                on_progress(steps_done, msg, screenshot=screenshot)
+                on_progress(steps_done, msg, screenshot=screenshot, observation=observation)
             except TypeError:
                 try:
-                    on_progress(steps_done, msg)
+                    on_progress(steps_done, msg, screenshot=screenshot)
                 except TypeError:
-                    on_progress()
+                    try:
+                        on_progress(steps_done, msg)
+                    except TypeError:
+                        on_progress()
 
     def metrics(phase: str, started: float) -> None:
         """Report one phase's wall time. Never lets telemetry break the loop."""
@@ -1637,6 +1682,13 @@ async def _run_loop(
                                     url = lk.get("url") if isinstance(lk, dict) else lk
                                     if url and url not in working_memory["pending_research_links"]:
                                         working_memory["pending_research_links"].append(url)
+                elif _track_research_evidence:
+                    # Also harvest directly-visited non-search pages for tasks that
+                    # completion_verifier classifies as RESEARCH even when dispatched via
+                    # simple_search/browser_task rather than _run_research_task.
+                    _record_results_page_as_research_source(
+                        working_memory, task_id, instruction, raw_url, raw_title, raw_text
+                    )
             except Exception:
                 pass
         current_digest = _state_digest(raw_obs)
@@ -2014,6 +2066,10 @@ async def _run_loop(
                     if working_memory.get("is_research"):
                         summary_msg = _finalize_research_summary(
                             task_id, conversation_id, working_memory, summary_msg
+                        )
+                    elif _track_research_evidence and raw_url and raw_text:
+                        _record_results_page_as_research_source(
+                            working_memory, task_id, instruction, raw_url, raw_title, raw_text
                         )
                     return {"final": "completed", "steps": steps_done, "summary": summary_msg,
                             "history": history, "url": raw_url, "last_obs": raw_obs, "working_memory": working_memory}
@@ -3632,9 +3688,6 @@ async def _run_loop(
         except Exception:
             step_narrative = f"Step {steps_done}: {action.get('type')} -> {safe_evidence}"
 
-        progress(step_narrative, screenshot=step_screenshot,
-                 observation=result.get("observation") or raw_obs)
-
         action_ok = bool(result.get("ok"))
         if action_ok:
             from .completion_verifier import verify_action_receipt
@@ -3651,6 +3704,10 @@ async def _run_loop(
             outcome = verify_step_outcome(action, result, before=raw_obs, receipt=None)
             action_status = "failed"
         _outcome_unverified = action_ok and not outcome["verified"]
+
+        progress(step_narrative, screenshot=step_screenshot,
+                 observation=result.get("observation") or raw_obs,
+                 status=action_status, result_ok=action_ok)
 
         entry = {
             "action": action,
@@ -7340,9 +7397,12 @@ async def _run_task_impl(task_id: str) -> None:
         await real_hub.broadcast_progress(record)
 
     def on_step_progress(steps: int = 0, msg: str = "", screenshot: Optional[str] = None,
-                         observation: Any = None) -> None:
+                         observation: Any = None, status: Optional[str] = None,
+                         result_ok: Optional[bool] = None) -> None:
         if observation is not None:
             record.last_observation = observation
+        record.step_status = status
+        record.step_result_ok = result_ok
         # REVIEW (Task 9 audit): the loop's tab registry lives in the
         # loop's working memory, but GET /api/task/{id} reports
         # record.tabs — and hub.register_tab is never called by the

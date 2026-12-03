@@ -425,9 +425,14 @@ async function handleMessage(taskId: string, raw: unknown, allowedDomains?: stri
     }, 50);
     return;
   }
-  const actionMs = typeof action?.timeoutMs === "number" && action.timeoutMs > 0
+  const requestedMs = typeof action?.timeoutMs === "number" && action.timeoutMs > 0
     ? Math.min(action.timeoutMs, 60_000)
     : 10_000;
+  // Navigation actions must load the remote page, wait for settlement, and
+  // observe/capture the DOM. Short or default budgets (e.g. 3s-10s + 5s)
+  // abort valid page loads mid-observe on heavy sites like Wikipedia.
+  const isNavAction = action?.type === "navigate" || action?.type === "new_tab";
+  const actionMs = isNavAction ? Math.max(requestedMs, 20_000) : requestedMs;
   try {
     const controller = new AbortController();
     const result = await withDeadline(

@@ -92,13 +92,21 @@ def generate_step_narrative(
 
     narrative = ""
 
+    err_reason = str(
+        ((result.get("error") or {}) if isinstance(result, dict) else {}).get("message")
+        or evidence_str
+        or "failed"
+    ).strip()
+
     # 1. NAVIGATION ACTIONS
     if action_type == "navigate":
         nav_url = params.get("url") or target_url
         site, query = _extract_site_and_query(nav_url)
         url_link = _link(nav_url)
 
-        if query:
+        if not ok:
+            narrative = f"Navigation to {site} failed ({err_reason[:120]}). {url_link}".strip()
+        elif query:
             if previous_site and previous_site.lower() != site.lower():
                 narrative = f"Now let's check on {site}, here we go — searching for '{query}'! {url_link}"
             elif step_num == 1:
@@ -149,7 +157,9 @@ def generate_step_narrative(
     elif action_type == "type":
         text_entered = params.get("text") or ""
         submit_flag = params.get("submit", False)
-        if text_entered:
+        if not ok:
+            narrative = f"Typing on {site_name} failed ({err_reason[:120]})."
+        elif text_entered:
             if submit_flag:
                 narrative = f"Typed '{text_entered}' into {site_name}'s search box and submitted..."
             else:
@@ -159,24 +169,42 @@ def generate_step_narrative(
 
     # 4. SCROLL ACTIONS
     elif action_type == "scroll":
-        narrative = f"Scrolling down on {site_name} to load more results and check other sellers..."
+        narrative = (
+            f"Scrolling on {site_name} failed ({err_reason[:120]})."
+            if not ok
+            else f"Scrolling down on {site_name} to load more results and check other sellers..."
+        )
 
     # 5. WAIT / OBSERVE ACTIONS
     elif action_type in ("wait", "observe"):
-        narrative = f"Pausing a moment for {site_name} to finish rendering all dynamic elements..."
+        narrative = (
+            f"{action_type.capitalize()} on {site_name} failed ({err_reason[:120]})."
+            if not ok
+            else f"Pausing a moment for {site_name} to finish rendering all dynamic elements..."
+        )
 
     # 6. FILE UPLOAD
     elif action_type == "upload_file":
-        narrative = f"Uploading the requested file attachment to {site_name}..."
+        narrative = (
+            f"Uploading file on {site_name} failed ({err_reason[:120]})."
+            if not ok
+            else f"Uploading the requested file attachment to {site_name}..."
+        )
 
     # 7. SELECT OPTION
     elif action_type == "select_option":
         option = params.get("value") or params.get("label") or "option"
-        narrative = f"Selected '{option}' from the dropdown on {site_name}."
+        narrative = (
+            f"Selecting '{option}' on {site_name} failed ({err_reason[:120]})."
+            if not ok
+            else f"Selected '{option}' from the dropdown on {site_name}."
+        )
 
     # FALLBACK
     else:
-        if why:
+        if not ok:
+            narrative = f"Action {action_type} on {site_name} failed ({err_reason[:120]})."
+        elif why:
             narrative = f"{why.strip()}"
         else:
             narrative = f"Executing {action_type} on {site_name}..."

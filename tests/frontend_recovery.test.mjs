@@ -163,7 +163,7 @@ test("selectChat restores intermediate steps into timeline on reload", () => {
   if (!agentAppTs.includes("msg.steps.forEach")) {
     throw new Error("selectChat does not iterate msg.steps to rehydrate intermediate steps");
   }
-  if (!agentAppTs.includes("addStepItem(st.message, st.stepNum)")) {
+  if (!agentAppTs.includes("addStepItem(st.message, st.stepNum")) {
     throw new Error("selectChat does not add intermediate steps to timeline");
   }
 });

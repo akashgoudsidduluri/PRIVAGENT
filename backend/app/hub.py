@@ -68,6 +68,8 @@ class TaskRecord:
     planner_ms: Optional[int] = None
     observe_ms: Optional[int] = None
     act_ms: Optional[int] = None
+    step_status: Optional[str] = None
+    step_result_ok: Optional[bool] = None
     # Task 11: per-step loop timings summary (durations, counts,
     # action types only — never page text, names, or values).
     # In-memory only; never persisted to a checkpoint.
@@ -506,6 +508,8 @@ class Hub:
                 "plannerMs": task.planner_ms,
                 "observeMs": task.observe_ms,
                 "actMs": task.act_ms,
+                "stepStatus": task.step_status,
+                "stepResultOk": task.step_result_ok,
                 # Task 11: per-step loop timings (durations + counts +
                 # action types only).
                 "timings": task.timings,
