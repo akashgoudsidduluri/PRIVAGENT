@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 from typing import Any, Optional, Protocol
 from urllib.parse import urlsplit
@@ -332,6 +333,33 @@ def _clean_history_for_prompt(history: list[dict[str, Any]]) -> list[dict[str, A
 
 def build_prompt(instruction: str, payload: PrivacyFilteredPayload, history: list[dict[str, Any]], working_memory: Optional[dict[str, Any]] = None, allowed_domains: Optional[list[str]] = None) -> str:
     mem_blocks = []
+    # Stream D (§8 / Phase 2 H1): the live extension state rides in
+    # working_memory as "extension_connected" (set by _real_planner from
+    # hub.extension_sockets at the start of the turn). It is popped here
+    # so it is stated once as a trusted directive — never buried in the
+    # untrusted working-memory JSON dump below, and never silently
+    # dropped when it is the only working-memory entry (its False value
+    # is falsy, so `any(working_memory.values())` alone would skip it).
+    _ext_connected = None
+    if working_memory and "extension_connected" in working_memory:
+        _ext_connected = working_memory.get("extension_connected")
+        working_memory = {k: v for k, v in working_memory.items() if k != "extension_connected"}
+    # Stream 1 (B1): the retrieval legs selected for this task ride
+    # in working_memory the same way ("retrieval_methods" /
+    # "retrieval_availability", set by _real_planner /
+    # plan_from_observation from select_methods_for_task). They are
+    # popped here so they are stated once as a trusted directive —
+    # never buried in the untrusted working-memory JSON dump below.
+    # An empty list is meaningful (no leg available) and is still
+    # rendered, so the pop uses `in` checks, not truthiness.
+    _retrieval_methods: Any = None
+    _retrieval_availability: Any = None
+    if working_memory and "retrieval_methods" in working_memory:
+        _retrieval_methods = working_memory.get("retrieval_methods")
+        working_memory = {k: v for k, v in working_memory.items() if k != "retrieval_methods"}
+    if working_memory and "retrieval_availability" in working_memory:
+        _retrieval_availability = working_memory.get("retrieval_availability")
+        working_memory = {k: v for k, v in working_memory.items() if k != "retrieval_availability"}
     if working_memory and any(working_memory.values()):
         user_prefs = working_memory.get("user_preferences")
         conv_hist = working_memory.get("conversation_history")
@@ -439,6 +467,33 @@ def build_prompt(instruction: str, payload: PrivacyFilteredPayload, history: lis
             mem_blocks.append(
                 f"<working-memory untrusted=\"true\">\n{json.dumps(other_mem, separators=(',', ':'))}\n</working-memory>\n"
             )
+
+    # Stream D (§8 / Phase 2 H1): the live-capability block is appended
+    # outside the working-memory `if` above, so a False value (the case
+    # that matters most — disconnected extension) is never skipped.
+    if _ext_connected is not None:
+        from .capabilities import live_capability_block as _live_capability_block
+
+        mem_blocks.append(_live_capability_block(bool(_ext_connected)))
+
+    # Stream 1 (B1): the selected retrieval legs, as a trusted block.
+    # Rendered whenever the caller selected legs — including the empty
+    # list (no leg available), which tells the model plainly that no
+    # retrieval step is runnable. Unknown method names are dropped,
+    # never passed through as text.
+    if _retrieval_methods is not None:
+        from .adaptive_retrieval import RetrievalMethod as _RetrievalMethod
+        from .adaptive_retrieval import retrieval_methods_block as _rm_block
+
+        _methods: list[Any] = []
+        for _m in (_retrieval_methods or []):
+            try:
+                _methods.append(_RetrievalMethod(_m))
+            except ValueError:
+                continue
+        mem_blocks.append(_rm_block(
+            _methods,
+            _retrieval_availability if isinstance(_retrieval_availability, dict) else {}))
 
     mem_str = "\n".join(mem_blocks) + ("\n" if mem_blocks else "")
     hist_cleaned = _clean_history_for_prompt(history)
@@ -720,6 +775,19 @@ def _provider_accepts_working_memory(provider: Any) -> bool:
     )
 
 
+def _demo_inbox_url() -> str:
+    """Demo inbox URL, derived from the configured public base at runtime.
+
+    M6/L3: the demo inbox is served by this backend itself, so its URL
+    is the backend's public base + /demo/inbox.html — never a hardcoded
+    localhost:8000. Set PRIVAGENT_PUBLIC_BASE_URL when the backend runs
+    on another host/port (e.g. the VM demo on :8001); the default keeps
+    laptop behaviour.
+    """
+    base = os.environ.get("PRIVAGENT_PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+    return f"{base}/demo/inbox.html"
+
+
 def try_deterministic_plan(
     instruction: str,
     payload: PrivacyFilteredPayload,
@@ -841,7 +909,7 @@ def try_deterministic_plan(
     # 5. Smart Email Assistant Initial Direct Navigation: e.g. "Check my inbox, identify the three most important unread emails..."
     if re.search(r"\b(?:check|inspect)\s+(?:my\s+)?(?:inbox|unread\s+emails?|emails?|mail)\b", inst, re.IGNORECASE):
         if curr_url in ("", "about:blank") or not history:
-            target_url = "http://localhost:8000/demo/inbox.html" if "demo" in inst.lower() else "https://mail.google.com"
+            target_url = _demo_inbox_url() if "demo" in inst.lower() else "https://mail.google.com"
             return TaskPlan(
                 goal="Open webmail inbox for email analysis",
                 notes=f"Navigating to webmail service at {target_url}",
@@ -973,6 +1041,50 @@ def plan_from_observation(*, instruction: str, payload: PrivacyFilteredPayload,
                           working_memory: Optional[dict[str, Any]] = None,
                           allowed_domains: Optional[list[str]] = None) -> TaskPlan:
     hist = history or []
+    # Stream 1 (B1/H1): every planner entry point funnels through
+    # here, so this is where the two live facts are settled.
+    #
+    # 1. Retrieval selection. When the caller did not already select
+    # legs (``_real_planner`` does, below), select them now from the
+    # task's own objective + URL + live capability state — the
+    # planner prompt then carries the selected legs (see
+    # ``build_prompt``). Selection failure must never break planning:
+    # the prompt simply carries no retrieval block then.
+    # 2. Extension short-circuit. ``extension_connected`` is read
+    # ONLY from working_memory — it is never guessed here (a caller
+    # that did not verify it leaves the key absent, and no refusal
+    # fires). When it is explicitly False, a plan that would act in
+    # the user's browser is refused with PLAN_INVALID instead of
+    # being returned for execution. This matters most for the
+    # deterministic path, which bypasses the prompt entirely (the
+    # model never sees the live line there), and as a backstop for
+    # an LLM plan that disobeyed the live-capability block. The
+    # pre-planning intent short-circuit lives upstream in the agent
+    # loop's browser gate (agentLoop.py, the extension check before
+    # _run_browser_loop) and in intent_router (extension_connected
+    # False routes browser-shaped asks NON_BROWSER); this check is
+    # the last line, not the first.
+    working_memory = dict(working_memory or {})
+    if "retrieval_methods" not in working_memory:
+        try:
+            from .adaptive_retrieval import select_methods_for_task
+
+            _methods, _avail = select_methods_for_task(
+                instruction=instruction,
+                url=getattr(payload, "url", "") or None,
+                interactive=bool(
+                    working_memory.get("is_browser_task")
+                    or working_memory.get("interactive")),
+            )
+            working_memory["retrieval_methods"] = [m.value for m in _methods]
+            working_memory["retrieval_availability"] = _avail
+        except Exception:
+            pass
+    _ext_connected = working_memory.get("extension_connected")
+    # (No pre-planning refusal here: the intent-level short-circuit
+    # lives upstream in the agent loop's browser gate and in
+    # intent_router, which have the classified intent — the per-plan
+    # refusals below are the enforcement in this module.)
     # Requirement 6: Avoid unnecessary LLM calls for deterministic browser operations
     is_llm = hasattr(provider, "_api_key") or hasattr(provider, "FALLBACK_MODELS") or getattr(provider, "is_llm", False)
     if is_llm:
@@ -996,6 +1108,12 @@ def plan_from_observation(*, instruction: str, payload: PrivacyFilteredPayload,
                 provider.last_model = "deterministic"
                 provider.last_latency_ms = 0
                 provider.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            # H1 (Stream 1): a deterministic plan is produced without
+            # any model seeing the live line — refuse browser steps
+            # here when the extension is verified disconnected, so
+            # the loop never executes a plan it cannot run.
+            if _ext_connected is False:
+                _refuse_plan_steps(det.steps, reason="extension disconnected")
             return det
 
     if _provider_accepts_working_memory(provider):
@@ -1003,7 +1121,34 @@ def plan_from_observation(*, instruction: str, payload: PrivacyFilteredPayload,
     else:
         raw = provider.plan_call(instruction, payload, hist)
     plan = _validate_plan(raw, payload=payload, history=hist, instruction=instruction, working_memory=working_memory, allowed_domains=allowed_domains)
+    if _ext_connected is False:
+        _refuse_plan_steps(plan.steps, reason="extension disconnected")
     return plan
+
+
+# Actions that act inside the user's browser tab (navigate, click,
+# type, …). A plan carrying one while the extension is verified
+# disconnected is refused (H1) — a wait / observe-only plan is not,
+# since it acts on nothing.
+_BROWSER_ACTION_TYPES: frozenset[str] = frozenset({
+    "navigate", "new_tab", "click", "type", "select_option", "set_date",
+    "upload_file", "switch_tab", "select_tab", "close_tab", "press",
+    "webmcp_tool", "ucp_checkout",
+})
+
+
+def _refuse_plan_steps(steps: Any, *, reason: str) -> None:
+    """Raise PLAN_INVALID when *steps* contain a browser action."""
+    for step in steps or []:
+        action = getattr(step, "action", None)
+        action_type = getattr(action, "type", None)
+        if action_type in _BROWSER_ACTION_TYPES:
+            raise ValueError(
+                "PLAN_INVALID: plan contains a browser action "
+                f"({action_type!r}) but the browser extension is "
+                f"disconnected ({reason}) — connect the extension "
+                "and retry; nothing was attempted in the browser"
+            )
 
 
 __all__ = ["SYSTEM_FRAME", "build_prompt", "plan_from_observation"]

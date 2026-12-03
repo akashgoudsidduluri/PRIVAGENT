@@ -143,6 +143,10 @@ def _origin_allowed(origin: Optional[str]) -> bool:
 # parameter is validated server-side by oauth_manager.complete().
 _AUTH_EXEMPT_PATHS = {"/api/health", "/health"}
 _OAUTH_CALLBACK_RE = re.compile(r"^/api/connectors/[^/]+/callback$")
+# L1: the only routes where ?token= is accepted (artifact preview /
+# download — plain <a href> links cannot send an Authorization
+# header). Every other /api/* GET must use the header.
+_ARTIFACT_GET_RE = re.compile(r"^/api/artifacts/[^/]+(?:/(?:download|preview))?$")
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -161,10 +165,7 @@ async def security_guard(request, call_next):
        spend it on the user's behalf.
     2. Every ``/api/*`` path except the exemptions above requires a
        valid bearer token (``Authorization: Bearer <token>``), checked
-       in constant time. GET requests may alternatively carry
-       ``?token=`` — plain ``<a href>`` artifact preview/download
-       links cannot send headers, and that is the only reason the
-       query form exists. A missing Origin does NOT bypass this step.
+       in constant time. Only artifact GETs (preview/download) may alternatively carry a query token -- plain <a href> links cannot send headers, and that is the only reason the query form exists. A missing Origin does NOT bypass this step.
     3. State-changing requests additionally need an allow-listed
        Origin/Referer or a valid bearer token (already enforced by
        step 2 for /api/*), so a simple cross-site form post cannot
@@ -206,8 +207,13 @@ async def security_guard(request, call_next):
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
             token = auth_header[7:].strip()
-        elif request.method == "GET":
-            # Anchor-navigation fallback (artifact preview/download).
+        elif request.method == "GET" and _ARTIFACT_GET_RE.fullmatch(path):
+            # Anchor-navigation fallback -- artifact preview/download
+            # ONLY (L1). Plain <a href> links cannot send an
+            # Authorization header, and that is the only reason the
+            # query form exists at all: a query token on any other GET
+            # (or any non-GET) is not accepted, so the token never
+            # lands in logs/history/Referer for ordinary API calls.
             token = request.query_params.get("token")
         if not verify_token(token):
             # Task 10: audit — failed local-auth attempts (no token
@@ -272,6 +278,14 @@ async def configure_connector(provider: str, body: ConnectorConfigureInput) -> d
     if provider not in {item["provider"] for item in oauth_manager.status()}:
         raise HTTPException(404, "unknown connector")
     auth_url = None
+    # D3: client credentials must be stored whenever they are supplied,
+    # even when a token is supplied too. The old if/elif stored tokens
+    # and silently dropped the credentials, so pasting a refresh token
+    # + Client ID/Secret together (exactly what the Connectors form
+    # sends) left client_configured False and the one-click Reconnect
+    # button never appeared.
+    if body.client_id and body.client_secret:
+        oauth_manager.set_credentials(provider, body.client_id, body.client_secret)
     if body.access_token or body.refresh_token:
         oauth_manager.set_tokens(provider, access_token=body.access_token, refresh_token=body.refresh_token)
         # Automatically update active email mission account email
@@ -297,7 +311,6 @@ async def configure_connector(provider: str, body: ConnectorConfigureInput) -> d
         except Exception as exc:
             logger.warning("Could not sync email profile for %s: %s", provider, exc)
     elif body.client_id and body.client_secret:
-        oauth_manager.set_credentials(provider, body.client_id, body.client_secret)
         try:
             auth_url = oauth_manager.start(provider)
         except Exception:
@@ -1032,6 +1045,10 @@ class ScheduledJobInput(BaseModel):
     schedule: str = Field(min_length=1, max_length=64)
     allowed_domains: Optional[list[str]] = Field(default=None, alias="allowedDomains")
     long_horizon: bool = Field(default=False, alias="longHorizon")
+    # Stream A: the chat the job was created from (direct API callers
+    # only; chat-created jobs go through agentLoop). The run's
+    # completion is posted back into this chat only.
+    conversation_id: Optional[str] = Field(default=None, alias="conversationId")
     model_config = {"populate_by_name": True}
 
 
@@ -1044,6 +1061,7 @@ async def create_scheduled_job(body: ScheduledJobInput) -> dict[str, Any]:
             body.instruction, body.schedule,
             allowed_domains=body.allowed_domains,
             long_horizon=body.long_horizon,
+            conversation_id=body.conversation_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1385,24 +1403,74 @@ async def preview_artifact(artifact_id: str) -> FileResponse:
     )
 
 
+# L1: the WebSocket subprotocol the browser clients offer alongside
+# the operator token: ["privagent.v1", <token>]. The token is the
+# second offered protocol value — it is CHECKED, never selected, so
+# it is not reflected in the handshake; the server selects only the
+# fixed marker (see _ws_accept). The operator token is hex, which is
+# a valid subprotocol token.
+_WS_SUBPROTOCOL = "privagent.v1"
+
+
+def _ws_token_valid(ws: WebSocket) -> bool:
+    """Check the operator token on a websocket handshake, from any
+    transport a client can actually send.
+
+    L1: ``?token=`` is NOT accepted here any more — query strings land
+    in server access logs, browser history, and Referer headers, and
+    the query form now exists only for artifact GETs (see
+    security_guard). Browser clients send the token as a
+    ``Sec-WebSocket-Protocol`` value (offered as
+    ["privagent.v1", <token>] — the token is only ever *checked*,
+    never selected as the accepted subprotocol, so it is not reflected
+    in the handshake); non-browser clients use ``Authorization:
+    Bearer``. Any one valid candidate passes; a missing token never
+    does.
+    """
+    candidates: list[str] = []
+    auth = ws.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        candidates.append(auth[7:].strip())
+    for part in (ws.headers.get("sec-websocket-protocol") or "").split(","):
+        part = part.strip()
+        if part:
+            candidates.append(part)
+    return any(verify_token(candidate) for candidate in candidates)
+
+
+def _ws_accept_subprotocol(ws: WebSocket) -> str | None:
+    """The subprotocol to select on accept, or None.
+
+    A browser that offers protocols REQUIRES the server to select one
+    — accepting with no selection fails the handshake. Select the
+    fixed marker when the client offered it; the token value is never
+    selected (it would be reflected in the handshake response).
+    """
+    offered = {
+        part.strip()
+        for part in (ws.headers.get("sec-websocket-protocol") or "").split(",")
+    }
+    return _WS_SUBPROTOCOL if _WS_SUBPROTOCOL in offered else None
+
+
 @app.websocket("/ws/extension")
 async def ws_extension(ws: WebSocket) -> None:
+    # C3: a token is required unconditionally. An allow-listed Origin
+    # is an additional check, never a substitute for the token — any
+    # page served from localhost (or any extension id) could otherwise
+    # drive the relay with no token at all. There is no first-run
+    # pairing exception: without a stored operator token the socket
+    # closes 1008 and the extension/UI must tell the operator to pair
+    # (token from backend/scripts/print_local_token.py, stored as
+    # privagentLocalToken in the extension / privagentLocalToken in
+    # the web UI's localStorage — see src/auth.ts).
     if not _origin_allowed(ws.headers.get("origin")):
-        # Extension service workers may connect without an Origin
-        # header; in that case a valid ?token= is the fallback gate.
-        # A wrong token is always rejected, and a missing token is
-        # accepted only for now (first-run pairing, before the
-        # extension has anywhere to store a token) and logged — a
-        # follow-up task should make the token mandatory here once the
-        # extension has a token-entry UI.
-        if not verify_token(ws.query_params.get("token")):
-            await ws.close(code=1008, reason="origin not allowed")
-            return
-        logger.warning("extension websocket connected without an Origin header; token accepted as fallback")
-    elif ws.query_params.get("token") is not None and not verify_token(ws.query_params.get("token")):
-        await ws.close(code=1008, reason="invalid token")
+        await ws.close(code=1008, reason="origin not allowed")
         return
-    await ws.accept()
+    if not _ws_token_valid(ws):
+        await ws.close(code=1008, reason="missing or invalid local auth token — pair the operator token first")
+        return
+    await ws.accept(subprotocol=_ws_accept_subprotocol(ws))
     hub.set_extension(ws)
     try:
         while True:
@@ -1436,17 +1504,14 @@ async def ws_extension(ws: WebSocket) -> None:
 
 @app.websocket("/ws/client")
 async def ws_client(ws: WebSocket) -> None:
+    # C3: same unconditional token gate as /ws/extension (see above).
     if not _origin_allowed(ws.headers.get("origin")):
-        # Same fallback as /ws/extension: a browser tab always sends
-        # an Origin, so a missing one means a non-browser client and
-        # must present a valid ?token= instead.
-        if not verify_token(ws.query_params.get("token")):
-            await ws.close(code=1008, reason="origin not allowed")
-            return
-    elif ws.query_params.get("token") is not None and not verify_token(ws.query_params.get("token")):
-        await ws.close(code=1008, reason="invalid token")
+        await ws.close(code=1008, reason="origin not allowed")
         return
-    await ws.accept()
+    if not _ws_token_valid(ws):
+        await ws.close(code=1008, reason="missing or invalid local auth token — pair the operator token first")
+        return
+    await ws.accept(subprotocol=_ws_accept_subprotocol(ws))
     hub.client_sockets.append(ws)
     try:
         while True:

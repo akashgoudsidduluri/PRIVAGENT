@@ -808,6 +808,173 @@ def _apply_authorized_host_override(
     return discovery_res
 
 
+# ---------------------------------------------------------------------------
+# Stream B: click-through allow-list + post-click URL check.
+# ---------------------------------------------------------------------------
+
+def _click_target_href(
+    action: dict[str, Any],
+    interactive: Any,
+    current_url: str,
+) -> str | None:
+    """The resolved http(s) href of the element a click step aims at.
+
+    The planner's click target carries no URL of its own — the href
+    lives on the observation's interactive element — so the gate
+    resolves it from the planning observation: an exact targetId
+    match, else a unique normalized-name match. A non-link target
+    (button, menu, toggle) or an ambiguous/unresolvable one returns
+    None, and the click is then judged on its outcome instead of
+    its destination. Relative hrefs resolve against the current
+    page URL; non-http(s) hrefs (javascript:, mailto:, #anchors)
+    are not navigations and return None.
+    """
+    target = action.get("target") or {}
+    params = action.get("params") or {}
+    direct = (
+        (params.get("url") if isinstance(params, dict) else None)
+        or (target.get("url") if isinstance(target, dict) else None)
+        or (target.get("href") if isinstance(target, dict) else None)
+    )
+    if isinstance(direct, str) and direct.startswith(("http://", "https://")):
+        return _unwrap_redirect(direct, current_url)
+    target_id = target.get("targetId") if isinstance(target, dict) else None
+    wanted_name = _target_name(target) if isinstance(target, dict) else ""
+    name_matches: list[str] = []
+    for el in interactive or []:
+        if isinstance(el, dict):
+            el_id = el.get("targetId") or el.get("target_id") or ""
+            el_name = str(el.get("name") or el.get("text") or "").strip().lower()
+            href = el.get("href") or ""
+        else:
+            el_id = getattr(el, "target_id", "") or ""
+            el_name = str(getattr(el, "name", "") or getattr(el, "text", "") or "").strip().lower()
+            href = getattr(el, "href", "") or ""
+        if not href:
+            continue
+        if target_id and el_id and str(el_id) == str(target_id):
+            resolved = urllib.parse.urljoin(current_url or "", href)
+            if resolved.startswith(("http://", "https://")):
+                return _unwrap_redirect(resolved, current_url)
+            return None
+        if wanted_name and el_name == wanted_name:
+            resolved = urllib.parse.urljoin(current_url or "", href)
+            if resolved.startswith(("http://", "https://")):
+                name_matches.append(_unwrap_redirect(resolved, current_url))
+    if len(name_matches) == 1:
+        return name_matches[0]
+    return None
+
+
+def _unwrap_redirect(url: str, base_url: str) -> str:
+    """The destination a search-redirect link actually lands on.
+
+    Google result links are ``/url?q=<dest>`` (or ``?url=<dest>``):
+    the href's host is google.com, but the browser lands on
+    ``<dest>``. The allow-list gate must judge the destination
+    host, not the redirector's — otherwise a redirect to a blocked
+    host sails past it. A plain href is returned unchanged.
+    """
+    try:
+        parts = urllib.parse.urlsplit(urllib.parse.urljoin(base_url or "", url))
+        query = urllib.parse.parse_qs(parts.query)
+        for key in ("q", "url"):
+            values = query.get(key) or []
+            if values and values[0].startswith(("http://", "https://")):
+                return values[0]
+    except ValueError:
+        pass
+    return url
+
+
+def _click_navigation_failed(
+    action: dict[str, Any],
+    result: dict[str, Any],
+    before_url: str,
+) -> str | None:
+    """Honest failure message when a click that should have navigated
+    did not — else None.
+
+    A click is expected to navigate when its ``verify`` text says so
+    ("navigated to …", "open the page") or its target href points at
+    a different page than the one the browser is on. The check
+    compares the post-action observation URL against the pre-click
+    URL (fragment-insensitive) and, when a target host is known,
+    against that host: still on the old page, or landed somewhere
+    other than the target, is a failure — the LeetCode run clicked
+    the same Google result twice and both "succeeded" while the URL
+    never left google.com. Clicks with no navigation expectation
+    (menus, toggles, same-page anchors, in-page actions) return
+    None and are judged by the normal outcome verifier instead.
+    """
+    target = action.get("target") or {}
+    # Raw display name (not the lowercased matcher form): the failure
+    # message is user-facing.
+    name = (
+        str(target.get("name") or target.get("targetId") or "click")
+        if isinstance(target, dict)
+        else "click"
+    )
+    verify = str(action.get("verify") or "")
+    href = None
+    params = action.get("params") or {}
+    if isinstance(params, dict) and isinstance(params.get("url"), str):
+        href = params.get("url")
+    elif isinstance(target, dict) and isinstance(target.get("href"), str):
+        href = target.get("href")
+    if href and href.startswith(("http://", "https://")):
+        # Judge the destination a redirect lands on, not the
+        # redirector (see _unwrap_redirect).
+        href = _unwrap_redirect(href, before_url)
+    expects_nav = bool(
+        re.search(r"navigat|load\s*page|open\s*(?:a\s+)?(?:tab|page)|go\s+to", verify, re.IGNORECASE)
+    )
+    expected_host: str | None = None
+    if href and href.startswith(("http://", "https://")):
+        try:
+            expected_host = (urlsplit(href).hostname or "").lower()
+            before_host = (urlsplit(before_url or "").hostname or "").lower()
+            if expected_host != before_host:
+                expects_nav = True
+        except ValueError:
+            expected_host = None
+    if not expects_nav:
+        return None
+    obs = result.get("observation") or {}
+    if isinstance(obs, dict):
+        after_url = str(obs.get("url") or "")
+    else:
+        after_url = str(getattr(obs, "url", "") or "")
+    evidence = str(result.get("evidence") or "")
+    if "opened new tab" in evidence.lower():
+        return None
+    def _no_frag(u: str) -> str:
+        try:
+            parts = urlsplit(u)
+            return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        except ValueError:
+            return u
+    if _no_frag(after_url) == _no_frag(before_url) or not after_url:
+        dest = f" — expected {expected_host}" if expected_host else ""
+        return (
+            f"click accepted on {name}, but the page did not change "
+            f"(still on {before_url or 'the same page'}){dest} — "
+            "the click did not reach its target"
+        )
+    if expected_host:
+        try:
+            after_host = (urlsplit(after_url).hostname or "").lower()
+        except ValueError:
+            after_host = ""
+        if after_host and after_host != expected_host:
+            return (
+                f"click accepted on {name}, but the browser landed on "
+                f"{after_host} instead of {expected_host} "
+                f"(now on {after_url}) — the click did not reach its target"
+            )
+    return None
+
+
 async def _run_loop(
     ext_hub: Any,
     *,
@@ -1044,7 +1211,16 @@ async def _run_loop(
         # Task 11: the operator is about to act in the browser — the
         # cached observation is for a page that is about to change.
         obs_cache.invalidate()
-        await _notify_extension_takeover(ext_hub, task_id, True)
+        # Stream D: scope the extension takeover to this task's browser
+        # session when known (record.session_id is set before the loop
+        # runs); the extension falls back to the global flag without it.
+        _takeover_session_id = None
+        try:
+            _takeover_rec = ext_hub.tasks.get(task_id) if hasattr(ext_hub, "tasks") else None
+            _takeover_session_id = getattr(_takeover_rec, "session_id", None)
+        except Exception:
+            _takeover_session_id = None
+        await _notify_extension_takeover(ext_hub, task_id, True, session_id=_takeover_session_id)
         # Task 10: audit — takeover start (kind + reason only; the
         # reason names the surface, never its contents).
         try:
@@ -1064,8 +1240,10 @@ async def _run_loop(
             # the TAKEOVER_END below would never run and every later
             # task would fail its first observation with TAKEOVER_ACTIVE
             # forever. Always clear the flag, whatever the wait did.
+            # (Stream D: the flag is per-session when the extension
+            # knows the session id, global otherwise — same call.)
             metrics("takeover_wait", takeover_started)
-            await _notify_extension_takeover(ext_hub, task_id, False)
+            await _notify_extension_takeover(ext_hub, task_id, False, session_id=_takeover_session_id)
         # Task 10: audit — takeover end with the outcome.
         try:
             from .audit import append_event as _audit_event2
@@ -2188,6 +2366,88 @@ async def _run_loop(
                     "the goal cannot be reached."
                 )
 
+        # Stream B: identical-step dedup. The detectors above only
+        # count strictly consecutive history entries, so a
+        # click-pause-click sequence evades all of them — live
+        # LeetCode 2026-12-03: click the Google result (no
+        # navigation), pause, click the SAME result again, then
+        # "could not open LeetCode". When the planner proposes the
+        # same action+target as the last consequential step and
+        # that step already FAILED, do NOT re-execute it: penalise,
+        # re-observe and re-plan instead. Intervening pause/wait/
+        # observe steps are skipped when looking back (they change
+        # nothing). The second such proposal stops the task honestly
+        # — it counts toward the loop-detection budget via
+        # _identical_step_proposals, which a later verified step
+        # resets (the page has genuinely moved on, so retrying an
+        # old step there is legitimate).
+        _last_consequential = None
+        for _h in reversed(history):
+            _ha = _h.get("action") or {}
+            if _ha.get("type") in {"pause", "wait", "observe"}:
+                continue
+            _last_consequential = _h
+            break
+        _last_act = (
+            _last_consequential.get("action") or {}
+            if _last_consequential is not None
+            else {}
+        )
+        _last_tid = (_last_act.get("target") or {}).get("targetId")
+        _new_tid = (action.get("target") or {}).get("targetId")
+        # A recovery re-target is NOT a repeat: after STALE_TARGET
+        # the planner re-observes and clicks the relocated element
+        # (same name, NEW targetId — scenario F). Only the literally
+        # same target counts as identical here; a fresh targetId
+        # means the planner adapted, and blocking it would break
+        # dynamic-page recovery.
+        _retargeted = bool(
+            _last_tid and _new_tid and str(_last_tid) != str(_new_tid)
+        )
+        if (
+            _last_consequential is not None
+            and not _retargeted
+            and _actions_match(_last_act, action)
+        ):
+            # Only an ACTUAL failure counts as dead: a step that
+            # executed ok but was never outcome-verified is a
+            # successful step, and repeating it can be legitimate
+            # (re-search after refining a form, re-clicking a submit
+            # button). The state-aware detector below owns the
+            # "succeeded but changed nothing" case. Treating
+            # unverified as dead blocked the re-search click in
+            # test_refinement_search_after_first_search_executes and
+            # pre-empted the state-aware detector's "identical page
+            # state" verdict in
+            # test_state_aware_loop_detection_identical_state.
+            # A failed click (e.g. the LeetCode click rewritten to
+            # ok:False NAVIGATION_FAILED by the post-click check)
+            # still lands here via result_ok False.
+            _prev_dead = (
+                _last_consequential.get("result_ok") is False
+                or _last_consequential.get("status") == "failed"
+            )
+            if _prev_dead:
+                _dedup_count = int(working_memory.get("_identical_step_proposals") or 0) + 1
+                working_memory["_identical_step_proposals"] = _dedup_count
+                if _dedup_count >= 2:
+                    return {
+                        "final": "budget_exceeded",
+                        "steps": steps_done,
+                        "summary": (
+                            f"Loop detected: action '{action.get('type')}' on the same target "
+                            "was proposed again after it already failed; "
+                            "stopping instead of re-executing it."
+                        ),
+                        "history": history,
+                    }
+                penalties.append(
+                    f"Do not repeat the {action.get('type')} step on the same target: it already "
+                    "failed. Re-observe and choose a different target or "
+                    "strategy, or conclude if the goal cannot be reached."
+                )
+                continue
+
         # Consecutive-failure loop detection: the check above only fires
         # for the SAME action with the SAME normalized error. A planner
         # that cycles targets (or hits varied errors) resets that counter
@@ -2602,6 +2862,36 @@ async def _run_loop(
                     checker_msg = (
                         f"Blocked navigation: {why}. The action was not executed. "
                         "Approve to allow this one navigation anyway, or reject to stop the task."
+                    )
+        # Stream B: the same gate for a click-THROUGH. A click was
+        # never checked (Task 3 only gated navigate/new_tab), so a
+        # click on a search result could leave for a host the
+        # allow-list forbids — the LeetCode run clicked a result
+        # whose host was blocked, twice, and neither click was
+        # denied before execution. The target href is resolved
+        # from the planning observation (see _click_target_href);
+        # a non-link click (button/menu/toggle) has no href and
+        # is not gated here — its outcome is judged after it runs.
+        if action.get("type") == "click" and effective_domains:
+            _click_href = _click_target_href(action, payload.interactive, raw_url)
+            if _click_href:
+                ok, why = check_url(_click_href, effective_domains)
+                if not ok:
+                    task3_flagged = True
+                    logger.warning("task %s: blocked click-through: %s", task_id, why)
+                    try:
+                        from .audit import append_event as _audit_event3c
+                        from urllib.parse import urlsplit as _audit_split_c
+
+                        _audit_host = (_audit_split_c(_click_href).hostname or "unknown")
+                        _audit_event3c("allowlist_denied",
+                                      f"click-through to {_audit_host} denied by allow-list",
+                                      actor="system", task_id=task_id)
+                    except Exception:
+                        pass
+                    checker_msg = (
+                        f"Blocked click-through: {why}. The action was not executed. "
+                        "Approve to allow this one click anyway, or reject to stop the task."
                     )
         findings = []
         # Task 11: a pinned batch step is a subset of a plan the
@@ -3192,6 +3482,28 @@ async def _run_loop(
                     "<untrusted_tool_content>[tool result withheld: "
                     "could not sanitize]</untrusted_tool_content>"
                 )
+        # Stream B: post-click URL check (loop side of the
+        # extension's doClick check). A click the extension reports
+        # ok for is only a navigation when the browser actually
+        # left the page: the LeetCode run clicked the same Google
+        # result twice and both "succeeded" while the URL never
+        # left google.com. When the step expected a navigation and
+        # the post-action observation is still on the pre-click
+        # URL (or landed on the wrong host), rewrite the result
+        # as a recoverable NAVIGATION_FAILED here — before the
+        # outcome verifier, the history entry and the loop
+        # detectors see it — instead of recording a phantom
+        # success the planner then repeats.
+        if action.get("type") == "click" and result.get("ok"):
+            _click_failed = _click_navigation_failed(action, result, raw_url)
+            if _click_failed is not None:
+                result = dict(result)
+                result["ok"] = False
+                result["error"] = {
+                    "code": "NAVIGATION_FAILED",
+                    "message": _click_failed,
+                    "recoverable": True,
+                }
         if session_id and result.get("ok"):
             obs = result.get("observation")
             if isinstance(obs, dict) and "tabId" in obs:
@@ -3379,6 +3691,11 @@ async def _run_loop(
             if penalty:
                 penalties.append(penalty)
         history.append(entry)
+        if action_ok and outcome.get("verified"):
+            # Stream B: a verified step is real progress — a later
+            # re-proposal of an older dead step starts a fresh
+            # identical-step count (see the dedup above).
+            working_memory.pop("_identical_step_proposals", None)
         redundant_repeats = 0
         # Research-retry bookkeeping (review #4, S4): the retry only
         # peeked at the queued link — remove it from the queue now that
@@ -3995,7 +4312,8 @@ class _AskUserGate:
 
 
 def _handle_schedule_intent(
-    intent: dict[str, Any], *, allowed_domains: Optional[list[str]] = None
+    intent: dict[str, Any], *, allowed_domains: Optional[list[str]] = None,
+    chat_id: Optional[str] = None,
 ) -> str:
     """Create a real scheduled job from a CONTRACTS §4 schedule intent
     (Stream D routes, Stream C owns the scheduler itself).
@@ -4038,7 +4356,8 @@ def _handle_schedule_intent(
     try:
         from .scheduler import create_job
 
-        job = create_job(instruction, schedule_str, allowed_domains=allowed_domains)
+        job = create_job(instruction, schedule_str, allowed_domains=allowed_domains,
+                         conversation_id=chat_id)
     except ValueError as exc:
         return f"I couldn't create that schedule: {exc}"
     except Exception:
@@ -4163,6 +4482,12 @@ async def _run_http_research_path(task_id: str, record: Any, classification: Any
     working_memory["research_knowledge_package"] = pkg.to_dict()
     working_memory["research_topic"] = pkg.topic.title
     working_memory["instruction"] = record.instruction
+    # Stream C: result.formats is empty when no format was explicitly
+    # requested (the pipeline no longer defaults to pdf) — a bare
+    # research ask completes on its research results, with no file.
+    # The artifact gate in loop_research decides explicitness from
+    # the instruction + classification; the formats list here only
+    # carries what the pipeline found.
     working_memory["requested_format"] = result.formats[0] if result.formats else None
     working_memory["deliverable_type"] = classification.deliverable_type
     working_memory["research_plan"] = pkg.metadata.get("research_plan")
@@ -4170,6 +4495,38 @@ async def _run_http_research_path(task_id: str, record: Any, classification: Any
     summary_msg = pkg.topic.findings_summary or pkg.topic.title
     final_msg = _finalize_research_summary(task_id, chat_id, working_memory, summary_msg)
     arts = working_memory.get("artifacts") or []
+    if not arts and working_memory.get("artifact_not_requested"):
+        # Stream C: research completed, no artifact was requested, so
+        # none was rendered. This is a completed research task, not a
+        # deliverable failure — the findings above are the result.
+        record.steps_done = max(1, result.steps_used)
+        record.state = "completed"
+        record.message = final_msg
+        record.route = {
+            "via": "http_research",
+            "planner_calls": result.planner_calls,
+            "steps": result.steps_used,
+            "sources_accepted": len(result.sources),
+            "sources_rejected": len(result.rejected),
+            "synthesis_path": result.synthesis_path,
+            "artifact": None,
+        }
+        _save_checkpoint_defensive(
+            task_id=task_id,
+            conversation_id=chat_id,
+            session_id=f"sess_http_research_{task_id}",
+            steps_done=record.steps_done,
+            raw_url="",
+            history=[{"role": "assistant", "content": record.message}],
+            working_memory=working_memory,
+        )
+        await real_hub.broadcast_progress(record)
+        if chat_id:
+            try:
+                _persist_agent_message(chat_id, record.message, evidence="research", task_id=task_id)
+            except Exception:
+                pass
+        return True
     if not arts:
         errors = working_memory.get("research_artifact_errors") or []
         detail = "; ".join(
@@ -4555,6 +4912,7 @@ def _create_reminder_job(
                 f"{REMINDER_JOB_PREFIX}{what}",
                 f"daily {when['utc_hhmm']}",
                 allowed_domains=record.allowed_domains,
+                conversation_id=record.chat_id,
             )
             when_text = when["label"]
         else:
@@ -4562,6 +4920,7 @@ def _create_reminder_job(
                 f"{REMINDER_JOB_PREFIX}{what}",
                 f"in {when['delay_minutes']} minutes",
                 allowed_domains=record.allowed_domains,
+                conversation_id=record.chat_id,
             )
             when_text = when["label"]
     except ValueError as exc:
@@ -4755,10 +5114,197 @@ async def run_task(task_id: str) -> None:
         _record_working_context_turn(task_id)
 
 
+def _memory_fast_path_blocked_by_directive(
+    instruction: str, history: list[dict[str, Any]] | None = None,
+) -> bool:
+    """True when the memory-first fast path must NOT answer this turn.
+
+    Stream D1 (live 2026-12-03): the fast path answers from memory
+    whenever ``recall_fast_path`` matches a known site/topic — and it
+    matches on the entry's tokens alone, so ANY mention of a known
+    site hijacks the turn. "Alert me when the Logitech MX Master 3S
+    on Flipkart drops below 9500" was answered with the stored
+    Flipkart description ("Flipkart — flipkart.com, Indian
+    e-commerce marketplace") and completed in 2.1 s with NO watch
+    created, because ``classify_intent`` (deterministic) calls a
+    monitor directive NON_BROWSER and the old guard only excluded
+    ``remind`` directives. A monitoring directive — and a reminder —
+    must reach its own handler, never complete as a site answer.
+    Bare site asks ("What is Flipkart?") and one-off price checks
+    ("Check the price of … on Flipkart") are NOT blocked here: the
+    memory answer is the designed behaviour for those, and the
+    later monitor branch would not claim them anyway.
+    """
+    text = instruction or ""
+    if re.search(r"\bremind\b", text, re.IGNORECASE):
+        return True
+    try:
+        from .continuous_monitoring_companion import (
+            is_continuous_monitoring_directive,
+        )
+
+        if is_continuous_monitoring_directive(text, history=history):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _memory_fast_path(record: Any, initial_memory: dict[str, Any],
+                          chat_id: Optional[str], task_id: str) -> bool:
+    """Stream F: memory-first fast path, extracted so the branches are
+    unit-testable. Consults agent memory BEFORE the planner /
+    research / browser. Returns True when the turn is completed from
+    memory (the caller returns); False when execution must continue
+    (no result, a stale price, a procedure head start, or any memory
+    failure). Completion mirrors the greeting fast path: route
+    labelled via agent_memory, 0 planner calls, state completed,
+    message persisted with evidence agent_memory. A stale price is
+    SHOWN (persisted to the chat) but never served as current. A
+    learned procedure is only a head start — stashed into
+    initial_memory for the planner, never auto-executed."""
+    try:
+        from .agent_memory import recall_fast_path
+
+        _mem_result = recall_fast_path(record.instruction)
+    except Exception:
+        return False
+    if _mem_result is None:
+        return False
+    _mem_kind = _mem_result.get("kind")
+    if _mem_kind == "price_stale":
+        # Shown, not completed: the user sees the last-seen price
+        # and that it is stale, then the live check below answers
+        # with a current price.
+        if chat_id:
+            try:
+                _persist_agent_message(
+                    chat_id, _mem_result.get("answer") or "",
+                    evidence="agent_memory", task_id=task_id,
+                )
+            except Exception:
+                pass
+        return False
+    if _mem_kind == "procedure":
+        # Head start only: the planner still runs, verifies each
+        # step, and the confirmation gate still applies.
+        initial_memory["agent_memory_procedure"] = {
+            "key": _mem_result.get("key"),
+            "site": _mem_result.get("site"),
+            "steps": _mem_result.get("steps") or [],
+            "params": _mem_result.get("params") or [],
+            "source": _mem_result.get("source"),
+            "confidence": _mem_result.get("confidence"),
+        }
+        return False
+    # site / topic / price (fresh) / episode: answered from memory,
+    # 0 planner calls, 0 browser calls.
+    _answer = _mem_result.get("answer") or ""
+    if _mem_kind == "topic":
+        # Stream F gap (live 2026-12-03): the topic result carries a
+        # diagram spec, but this path returned the explanation text
+        # only — "explain recursion with a diagram" completed with no
+        # diagram artifact. Render the stored topic (explanation +
+        # facts + Mermaid diagram) through the existing research
+        # renderer and register it like a research deliverable, so
+        # the chat artifacts list and the download/preview links
+        # work. A render failure never fails the turn: the text
+        # answer is still correct on its own.
+        _diagram = _mem_result.get("diagram") or {}
+        if _diagram.get("mermaid"):
+            try:
+                import re as _re
+                from pathlib import Path as _Path
+
+                from .agent_memory import render_topic_artifact
+
+                _slug = _re.sub(
+                    r"[^a-zA-Z0-9_\-]",
+                    "_",
+                    str(_mem_result.get("key") or "topic").strip(),
+                )[:40] or "topic"
+                _arts_dir = (
+                    _Path(__file__).resolve().parents[1] / "data" / "artifacts" / task_id
+                )
+                _arts_dir.mkdir(parents=True, exist_ok=True)
+                _out = _arts_dir / f"{_slug}_diagram.md"
+                _entry = {
+                    "key": _mem_result.get("key"),
+                    "title": _mem_result.get("key"),
+                    "explanation": _mem_result.get("explanation") or _answer,
+                    "facts": list(_mem_result.get("facts") or []),
+                    "diagram": dict(_diagram),
+                    "source": _mem_result.get("source"),
+                    "confidence": _mem_result.get("confidence"),
+                }
+                render_topic_artifact(_entry, str(_out), "markdown")
+                _out_text = _out.read_text(errors="replace") if _out.exists() else ""
+                if _out.exists() and _out.stat().st_size > 0 and "mermaid" in _out_text:
+                    from . import db as _db
+
+                    _db.save_artifact(
+                        {
+                            "artifact_id": f"art_{task_id}_memory_diagram",
+                            "task_id": task_id,
+                            "conversation_id": chat_id or "default",
+                            "filename": _out.name,
+                            "filepath": str(_out),
+                            "file_format": "markdown",
+                            "mime_type": "text/markdown; charset=utf-8",
+                            "file_size_bytes": _out.stat().st_size,
+                            "title": f"{_mem_result.get('key')} — diagram (from agent memory)",
+                            "summary": (
+                                "Topic explanation + diagram, rendered from stored "
+                                "agent memory — no live research run."
+                            ),
+                            "metadata": {
+                                "served_from": "agent_memory",
+                                "source": _mem_result.get("source"),
+                                "confidence": _mem_result.get("confidence"),
+                                "kind": "topic_diagram",
+                            },
+                        }
+                    )
+                    _kb = _out.stat().st_size / 1024.0
+                    _answer = (
+                        f"{_answer}\n\n📄 **Diagram:** [{_out.name}] "
+                        f"(Markdown, {_kb:.1f} KB). Available for download."
+                    )
+            except Exception:
+                pass
+    record.route = {"via": "agent_memory", "path": "fast",
+                    "deterministic": True, "planner_calls": 0}
+    record.steps_done = 1
+    record.state = "completed"
+    record.message = _answer
+    await real_hub.broadcast_progress(record)
+    if chat_id:
+        try:
+            _persist_agent_message(chat_id, record.message, evidence="agent_memory", task_id=task_id)
+        except Exception:
+            pass
+    return True
+
+
 async def _run_task_impl(task_id: str) -> None:
     """Production entrypoint — wires real hub, real planner, live observation."""
     record: TaskRecord = real_hub.tasks[task_id]
     chat_id = record.chat_id
+    # B10/M3: stamp the intent defaults FIRST. Four early returns below
+    # (pending ask-user answer, fired-reminder receipt, compound
+    # completion, ask-user cancel/timeout/refusal) return before the
+    # classification at :5695 ever runs, and the durable record
+    # (task_records.intent, checkpoints, long-memory verified-run
+    # checks) otherwise reads intent=None / raises AttributeError on
+    # is_browser_task. The default is NON_BROWSER / False — every one
+    # of those paths is a non-browser delivery — and the compound
+    # branch overwrites intent with COMPOUND while classification
+    # overwrites both fields below, so no later branch can observe a
+    # stale default. Returns after :5695 are already covered by the
+    # classification assignment (audited: every return in this
+    # function after that line runs with both fields set).
+    record.intent = "NON_BROWSER"
+    record.is_browser_task = False
     # Stream D: a chat message sent while another task in this chat is
     # awaiting_input IS the answer to its pending question. Deliver it
     # and return — no new task is started for the answer itself.
@@ -5031,6 +5577,60 @@ async def _run_task_impl(task_id: str) -> None:
         "latest_checkpoint": latest_cp,
     }
 
+    # Stream F (live 2026-12-03): memory-first means memory BEFORE
+    # the planner. The semantic classifier below is a model call and
+    # it is nondeterministic: the same "LeetCode" classified
+    # conversational once and simple_search the next time, routing
+    # the repeat into a blocked research path instead of memory (and
+    # costing a 2.6 s model call for a 0-call answer). Consult memory
+    # first on the deterministic route only: classify_intent with no
+    # semantic classifier already separates bare site/topic asks
+    # (non-browser) from navigation directives ("open LeetCode" is a
+    # browser task), so a memory hit here can never hijack a browser
+    # task. A miss — or a procedure/stale-price head start, which
+    # returns False — falls through to the normal semantic
+    # classification below unchanged.
+    try:
+        _det_classification = classify_intent(
+            record.instruction,
+            context=intent_context,
+            semantic_classifier=None,
+        )
+        # Narrow guard: a reminder, or a monitoring directive, that
+        # merely *mentions* a known site ("remind me to check
+        # LeetCode", "alert me when the MX Master 3S on Flipkart
+        # drops below 9500") must reach its own handler, not
+        # complete as a site answer — recall matches on the entry's
+        # tokens alone, so any mention of a known site would
+        # otherwise hijack the directive (Stream D1: the Flipkart
+        # watch ask was answered with the stored Flipkart
+        # description and no watch was created). See
+        # _memory_fast_path_blocked_by_directive.
+        # The in-place fast path below was REMOVED (it double-
+        # delivered the stale-price note); this pre-classify call
+        # is the only fast-path consultation now.
+        _is_directive = _memory_fast_path_blocked_by_directive(
+            record.instruction,
+            history=initial_memory.get("conversation_history", []),
+        )
+        if not _det_classification.is_browser and not _is_directive:
+            if await _memory_fast_path(record, initial_memory, chat_id, task_id):
+                # The fast path completes the turn before the semantic
+                # classification below ever runs, so record.intent
+                # would stay None — but the deterministic route already
+                # proved this turn non-browser, so stamp it here
+                # (test_intent_and_sessions asserts NON_BROWSER on
+                # memory-served conversational turns). Same for
+                # is_browser_task: it is only assigned after the
+                # semantic classification (line ~5652), so a
+                # memory-served turn left it unset entirely and the
+                # test raised AttributeError.
+                record.intent = "NON_BROWSER"
+                record.is_browser_task = False
+                return
+    except Exception:
+        pass
+
     # Stream 1 (CONTRACTS5): the production semantic classifier — a
     # provider-backed callable the objective builder consults ONLY for
     # ambiguous/compound instructions. Built per task so the log lines
@@ -5291,8 +5891,42 @@ async def _run_task_impl(task_id: str) -> None:
     # 4. NEW_RESEARCH: Fresh isolated research mission
     # -----------------------------------------------------------------------
 
+    # Email turns are never research operations. A pronoun follow-up
+    # ("change it to 5 mins") in a chat whose last assistant message
+    # is a long summary was classified EXPORT_EXISTING_PACKAGE, and
+    # the turn died with "Failed to generate artifact in PDF format"
+    # while the email task never changed (live 2026-12-03). The
+    # chat-update predicate is only applied when an email mission is
+    # actually active in this chat, so a bare "resume" in a research
+    # chat still resumes research.
+    from .email_intelligence.companion_queries import is_email_companion_query
+    from .email_intelligence.mission_setup import (
+        get_active_email_mission,
+        get_email_mission_for_chat,
+        is_email_interval_change_instruction,
+        is_email_mission_control_instruction,
+        is_email_mission_setup_instruction,
+    )
+    from .email_intelligence.sync_engine import is_email_mission_chat_update
+
+    _is_email_turn = (
+        is_email_mission_setup_instruction(record.instruction)
+        or is_email_mission_control_instruction(record.instruction)
+        or is_email_interval_change_instruction(record.instruction)
+        or is_email_companion_query(record.instruction)
+        or (
+            is_email_mission_chat_update(record.instruction)
+            # Active OR paused: a paused mission still owns its
+            # "resume" — with active-only, "resume" was swallowed by
+            # the research RESUME dispatch ("no mission to continue")
+            # before the chat-update branch ever ran (pytest
+            # test_run_task_stop_then_resume_email_mission).
+            and get_email_mission_for_chat(chat_id) is not None
+        )
+    )
+
     # A. Deliverable-Only Execution
-    if classification.operation_type == ResearchOperationType.EXPORT_EXISTING_PACKAGE:
+    if classification.operation_type == ResearchOperationType.EXPORT_EXISTING_PACKAGE and not _is_email_turn:
         export_session_id = f"sess_export_{task_id}"
         record.state = "running"
         record.message = "Preparing deliverable export..."
@@ -5423,7 +6057,7 @@ async def _run_task_impl(task_id: str) -> None:
             return
 
     # B. Continuation / Resumption Handling
-    if classification.operation_type == ResearchOperationType.RESUME_EXISTING_MISSION:
+    if classification.operation_type == ResearchOperationType.RESUME_EXISTING_MISSION and not _is_email_turn:
         from . import db
         # Check for interrupted in-flight checkpoint
         if latest_cp and latest_cp.get("step_index", 0) > 0 and latest_cp.get("working_memory", {}).get("research_stage") != "completed":
@@ -5513,7 +6147,7 @@ async def _run_task_impl(task_id: str) -> None:
                 return
 
     # C. Refinement of Existing Research
-    if classification.operation_type == ResearchOperationType.REFINE_EXISTING_RESEARCH:
+    if classification.operation_type == ResearchOperationType.REFINE_EXISTING_RESEARCH and not _is_email_turn:
         from .research.package_resolver import resolve_target_package
         from .research.models import ResearchKnowledgePackage, ResearchSubtopic
         res = resolve_target_package(chat_id=chat_id, instruction=record.instruction, context=intent_context)
@@ -5645,6 +6279,21 @@ async def _run_task_impl(task_id: str) -> None:
                     pass
             return
 
+        # Stream F: memory-first fast path — now consulted BEFORE
+        # classification (see the pre-classify call above), so it is
+        # NOT repeated here. Repeating it double-delivered the stale
+        # price note (live 2026-12-03: the "last seen … stale" message
+        # appeared twice in the chat, once per call) and double-stashed
+        # procedures. The pre-classify call already completed memory
+        # turns, stashed procedure head starts, and showed stale
+        # prices; reaching this line means memory did not answer.
+        # NOTE (Stream B integration finding): the pre-classify call
+        # is gated on the deterministic non-browser route, so a bare
+        # "LeetCode" is answered from memory while "open LeetCode"
+        # (browser) still navigates. That also means the procedure
+        # stash has no browser-planner consumer on this path yet: see
+        # the report gap.
+
         record.state = "running"
         record.message = "Thinking..."
         await real_hub.broadcast_progress(record)
@@ -5658,6 +6307,12 @@ async def _run_task_impl(task_id: str) -> None:
                 is_email_mission_control_instruction,
                 handle_email_mission_control,
                 get_active_email_mission,
+                get_email_mission_for_chat,
+                parse_frequency_seconds,
+            )
+            from .email_intelligence.sync_engine import (
+                is_email_mission_chat_update,
+                update_email_mission_from_chat,
             )
             from .email_intelligence.companion_queries import is_email_companion_query
             from .connectors.calendar_companion import (
@@ -5765,7 +6420,34 @@ async def _run_task_impl(task_id: str) -> None:
                 pass
             from .intent_router import should_route_email_interval
 
-            if should_route_email_interval(
+            # Stream B: a one-off price ask is answered in THIS chat
+            # from a single read — no watch, no job, no artifact.
+            # handle_price_check returns None when no usable product
+            # page URL is available (no link in this turn or in the
+            # chat history, or only a store search page); the turn
+            # then runs the normal chain below and the browser task
+            # searches now, so "check the price of X" just works in
+            # plain chat with or without a pasted link. Placed FIRST
+            # in the chain on purpose: a price_check objective can
+            # never be a monitor/schedule/email turn (the objective
+            # guard excludes every watch signal), so no later branch
+            # may claim it.
+            _price_answer: Optional[str] = None
+            if (
+                _branch_objective is not None
+                and _branch_objective.primary_intent == "price_check"
+            ):
+                from .continuous_monitoring_companion import handle_price_check
+
+                _price_answer = await handle_price_check(
+                    record.instruction,
+                    chat_id=chat_id,
+                    history=initial_memory.get("conversation_history", []),
+                    objective=_branch_objective.to_dict(),
+                )
+            if _price_answer is not None:
+                answer = _price_answer
+            elif should_route_email_interval(
                 _branch_objective, record.instruction, bool(_active_email_mission)
             ):
                 answer = await handle_email_interval_change(record.instruction, chat_id=chat_id)
@@ -5784,6 +6466,48 @@ async def _run_task_impl(task_id: str) -> None:
                     cal_section = await handle_compound_calendar(record.instruction, chat_id=chat_id)
                     if cal_section:
                         answer = f"{answer}\n\n---\n\n{cal_section}"
+            elif (
+                _branch_objective is not None
+                and _branch_objective.primary_intent == "monitor_inbox"
+                and parse_frequency_seconds(record.instruction) is not None
+            ):
+                # Safety net: the semantic classifier says "monitor
+                # inbox" with a stated cadence, but no deterministic
+                # email regex matched this phrasing. Route to the email
+                # setup handler (which answers honestly when no account
+                # is connected) instead of the model sink, which
+                # hallucinates a setup confirmation and creates nothing.
+                # The cadence guard keeps one-off inbox queries
+                # ("check my inbox now for the interview invite") off
+                # this branch.
+                answer = await handle_email_intelligence_instruction(record.instruction, chat_id=chat_id)
+            elif is_email_mission_chat_update(record.instruction) and (
+                _active_email_mission is not None
+                or get_email_mission_for_chat(chat_id) is not None
+            ):
+                # Chat-update fallback: "change it to 5 mins" /
+                # "only notify, don't delete" / "stop it" / "resume"
+                # update the SAME email task in place via
+                # update_email_mission_from_chat. The interval/control
+                # branches above only recognise their narrow phrasings
+                # ("every N", "stop email monitoring"), so without this
+                # the turn fell to the model sink (or, when the semantic
+                # classifier said update_monitor, to the product-watch
+                # handler, which has no email mission to update) — and
+                # the DB stayed unchanged. Placed BEFORE the
+                # objective-monitor branch on purpose: when an email
+                # mission is active in THIS chat, a pronoun update
+                # ("change it", "stop it") refers to it. The guard
+                # accepts a PAUSED mission too, or "resume" could never
+                # reach this branch (there is no active mission while
+                # paused). Guarded by the mission in this chat, so a
+                # bare "stop it" in a chat with no email task never
+                # lands here and the monitor branches below still own it.
+                _upd_target = _active_email_mission or get_email_mission_for_chat(chat_id)
+                _chat_update = update_email_mission_from_chat(
+                    _upd_target["id"], record.instruction
+                )
+                answer = _chat_update["reply"]
             elif is_calendar_query(record.instruction):
                 answer = await handle_calendar_instruction(record.instruction, chat_id=chat_id)
             elif _reminder_parsed is not None:
@@ -5835,7 +6559,8 @@ async def _run_task_impl(task_id: str) -> None:
                 )
             elif _schedule_intent is not None:
                 answer = _handle_schedule_intent(
-                    _schedule_intent, allowed_domains=record.allowed_domains
+                    _schedule_intent, allowed_domains=record.allowed_domains,
+                    chat_id=chat_id,
                 )
             elif is_continuous_monitoring_directive(
                 record.instruction,
@@ -6022,6 +6747,18 @@ async def _run_task_impl(task_id: str) -> None:
                         + "\n".join(mem_lines)
                         + "\nAnswer recall questions from these facts. If the fact is not listed, say you do not remember it — do not invent one.\n</remembered-facts>"
                     )
+                # Stream D (§8 / Phase 2 H1): the conversational sink
+                # gets the same live extension line as the planner —
+                # otherwise a question answered here claims browser
+                # ability it never checked. When no facts were recalled
+                # the system prompt would have defaulted to
+                # SYSTEM_CAPABILITY_PROMPT inside chat_call anyway, so
+                # the only change is the appended live line.
+                from .capabilities import SYSTEM_CAPABILITY_PROMPT as _SYS_CAP
+                from .capabilities import live_capability_line as _live_line
+
+                _live = _live_line(bool(getattr(real_hub, "extension_sockets", None)))
+                sys_prompt = (sys_prompt + "\n\n" + _live) if sys_prompt else (_SYS_CAP + "\n\n" + _live)
                 if _gated_reminder_answer is not None:
                     # Deterministic reminder (see above): the job
                     # receipt is the answer — no provider call, so the
@@ -6091,7 +6828,12 @@ async def _run_task_impl(task_id: str) -> None:
                     UNVERIFIED_SUGGESTION_NOTE,
                     needs_unverified_suggestion_note,
                 )
-                if needs_unverified_suggestion_note(record.instruction, answer):
+                # Stream B: a price_check answer is a VERIFIED live
+                # read (handle_price_check read the page's structured
+                # price seconds ago), not a conversational suggestion
+                # from model knowledge — the "didn't check the stores"
+                # note would contradict it, so it never applies here.
+                if _price_answer is None and needs_unverified_suggestion_note(record.instruction, answer):
                     if "didn't check the stores" not in answer:
                         answer = f"{answer}\n\n{UNVERIFIED_SUGGESTION_NOTE}"
                     if ALERT_OFFER_MARKER not in answer:
@@ -6134,21 +6876,38 @@ async def _run_task_impl(task_id: str) -> None:
                         pass
                 return
 
-            verified = verify_task_completion(
-                instruction=record.instruction,
-                candidate_state="completed",
-                message=answer,
-                observation=None,
-                working_memory=initial_memory,
-                chat_id=chat_id,
-            )
-            record.steps_done = 1
-            # fixA M7: record the outcome under the CONTRACTS4 §4
-            # state taxonomy (blocked / completed / awaiting_input),
-            # not the verifier's raw state.
-            record.state = _map_outcome_state(
-                record.instruction, verified.state, verified.message)
-            record.message = verified.message
+            if _price_answer is not None:
+                # Stream B: a price_check answer is a deterministic
+                # VERIFIED read (structured price field, or an honest
+                # unavailable) — it is not a research product, so the
+                # completion verifier must not grade it as one:
+                # classify_instruction_type labels every "price" ask
+                # RESEARCH and Rule 6 then prepends "Research
+                # incomplete" and fails the turn, the same wart its
+                # own comment (completion_verifier.py, the price-watch
+                # carve-out) documents for watch confirmations. The
+                # proper long-term fix is a price_check carve-out in
+                # classify_instruction_type; until that lands, the
+                # deterministic answer completes here as-is.
+                record.steps_done = 1
+                record.state = "completed"
+                record.message = answer
+            else:
+                verified = verify_task_completion(
+                    instruction=record.instruction,
+                    candidate_state="completed",
+                    message=answer,
+                    observation=None,
+                    working_memory=initial_memory,
+                    chat_id=chat_id,
+                )
+                record.steps_done = 1
+                # fixA M7: record the outcome under the CONTRACTS4 §4
+                # state taxonomy (blocked / completed / awaiting_input),
+                # not the verifier's raw state.
+                record.state = _map_outcome_state(
+                    record.instruction, verified.state, verified.message)
+                record.message = verified.message
             # FIX-B (M10): this turn did not answer a pending
             # ask-user question — it ran as its own task instead
             # (see _deliver_pending_ask_user_answer). The pending
@@ -6157,7 +6916,7 @@ async def _run_task_impl(task_id: str) -> None:
             _deferred = getattr(record, "deferred_ask_user", None)
             if isinstance(_deferred, dict) and _deferred.get("question"):
                 record.message = (
-                    f"{verified.message}\n\n---\n\nStill waiting on my earlier question: "
+                    f"{record.message}\n\n---\n\nStill waiting on my earlier question: "
                     f"{_deferred['question']} Reply with the answer when you're ready."
                 )
             await real_hub.broadcast_progress(record)
@@ -6232,7 +6991,7 @@ async def _run_task_impl(task_id: str) -> None:
             _sched = None
         if _sched is not None:
             _answer = _handle_schedule_intent(
-                _sched, allowed_domains=record.allowed_domains
+                _sched, allowed_domains=record.allowed_domains, chat_id=chat_id
             )
             record.steps_done = 1
             record.state = "completed" if _answer.startswith("Scheduled (") else "failed"
@@ -6250,6 +7009,52 @@ async def _run_task_impl(task_id: str) -> None:
             return
         if await _run_http_research_path(task_id, record, classification, initial_memory, chat_id):
             return
+
+    # Stream D2 (Feature 2): a SCHEDULE intent is not a browser task —
+    # same pre-check as the RESEARCH_TASK intercept above, for the
+    # browser-classified shape. "Check https://example.com every 2
+    # minutes" classifies is_browser=True (simple_search /
+    # NEW_BROWSER_TASK), so without this it dies at the extension gate
+    # below even though creating the job needs no browser at all (seen
+    # live 2026-12-03: "Blocked: the Chrome extension is not
+    # connected", no job, no watch). The monitor guard is the same
+    # ordering the non-browser chain uses: a monitor-control objective
+    # (update/pause/resume/cancel/list, or any monitor_* intent) must
+    # never be swallowed as a bogus scheduled job — "update it to
+    # check every 45 minutes" parses as a schedule ("update it to
+    # check") but its objective is update_monitor, so it falls through
+    # to the extension gate exactly as before.
+    _sched2 = None
+    _obj_intent = getattr(getattr(classification, "objective", None), "primary_intent", None)
+    if _obj_intent not in {
+        "update_monitor", "pause_monitor", "resume_monitor",
+        "cancel_monitor", "list_monitors", "monitor_product",
+        "monitor_website", "monitor_new_listings", "monitor_inbox",
+    }:
+        try:
+            from .intent_router import detect_schedule_intent as _detect_sched2
+
+            _sched2 = _detect_sched2(record.instruction)
+        except Exception:
+            _sched2 = None
+    if _sched2 is not None:
+        _answer = _handle_schedule_intent(
+            _sched2, allowed_domains=record.allowed_domains, chat_id=chat_id
+        )
+        record.steps_done = 1
+        record.state = "completed" if _answer.startswith("Scheduled (") else "failed"
+        record.message = _answer
+        await real_hub.broadcast_progress(record)
+        if chat_id:
+            try:
+                _persist_agent_message(
+                    chat_id, _answer,
+                    evidence="scheduled" if record.state == "completed" else "failed",
+                    task_id=task_id,
+                )
+            except Exception:
+                pass
+        return
 
     # 3. BROWSER Tasks (NEW_BROWSER_TASK, CONTINUE_BROWSER_TASK, USE_EXISTING_USER_TAB)
     if not real_hub.extension_sockets:
@@ -6726,6 +7531,13 @@ async def _run_task_impl(task_id: str) -> None:
                 "Blocked: the Chrome extension disconnected mid-task, so the browser run stopped. "
                 "Reconnect the extension and retry — the task itself did not fail."
             )
+        elif isinstance(exc, ProviderUnavailable):
+            # C2: _real_planner raises this before any step runs when no
+            # planner provider is configured. Say so plainly in the
+            # record (what polling/UI shows) instead of the generic
+            # "loop error:" prefix — and never fall back to a canned
+            # mock answer. The chat copy below persists the same text.
+            record.message = str(exc)
         else:
             record.message = f"loop error: {exc}"
         session_manager.update_status(session.session_id, "cancelled" if cancelled else "failed")
@@ -6842,9 +7654,18 @@ def _provider_for_config(skip_ollama: bool = False):
     """Pick a planner provider. Explicit mock wins even with keys present.
 
     Runtime selection (POST /api/llm/config) wins over static config so the
-    provider can be switched without restarting the application. Raises only
-    when a runtime selection itself cannot be built; the static paths below
-    keep their existing fallthrough behavior.
+    provider can be switched without restarting the application. Raises
+    :class:`ProviderUnavailable` when a runtime selection itself cannot
+    be built — and, C2, when NO real provider can be built and mock was
+    not explicitly chosen: the old bare ``return MockProvider()`` at the
+    end of the chain silently served canned mock answers whenever no key
+    was configured, which looked like real AI. ``config.PROVIDER`` alone
+    cannot tell explicit mock from "nothing configured" (it defaults to
+    "mock" when no key exists), so explicitness comes from
+    ``config.PROVIDER_EXPLICIT_MOCK`` (NAVIGATOR_PROVIDER / PRIVAGENT_
+    PLANNER explicitly set to "mock"). A non-explicit "mock" falls
+    through to the keyed branches below, so a configured key still
+    wins; only a chain with nothing usable raises.
 
     Task 10 (local planner): ``PRIVAGENT_PLANNER_LOCAL_ONLY=true`` makes
     the chain ollama -> fail — when Ollama is unreachable this raises
@@ -6889,7 +7710,7 @@ def _provider_for_config(skip_ollama: bool = False):
         except ProviderUnavailable:
             raise
     from .providers.mock import MockProvider
-    if config.PROVIDER == "mock":
+    if config.PROVIDER == "mock" and getattr(config, "PROVIDER_EXPLICIT_MOCK", False):
         return MockProvider()
     if not skip_ollama and (
         config.PROVIDER == "ollama" or getattr(config, "PLANNER_LOCAL_FIRST", False)
@@ -6932,7 +7753,21 @@ def _provider_for_config(skip_ollama: bool = False):
     if config.GEMINI_API_KEY:
         from .providers.gemini import GeminiProvider
         return GeminiProvider(api_key=config.GEMINI_API_KEY)
-    return MockProvider()
+    # C2: no real provider could be built and mock was not explicitly
+    # chosen — fail loudly instead of silently serving canned mock
+    # answers. The message names the fix; callers surface it as a
+    # failed task (browser path: _run_task_impl except; chat path:
+    # conversational except; research path: _run_research_http), never
+    # as a mock reply. Explicit mock (NAVIGATOR_PROVIDER=mock, or a
+    # runtime mock selection) still returns MockProvider above.
+    raise ProviderUnavailable(
+        "No planner provider is configured: no LLM API key is set "
+        "(DEEPAI_GATEWAY_KEY, GROQ_API_KEY, GEMINI_API_KEY, or "
+        "ANTSEED_API_KEY) and no provider was explicitly selected. "
+        "Configure a real provider in Settings → Provider, or set "
+        "NAVIGATOR_PROVIDER=mock explicitly to use the mock provider "
+        "for tests. No canned mock answer was given."
+    )
 
 
 def _real_planner(record: TaskRecord):
@@ -6943,8 +7778,35 @@ def _real_planner(record: TaskRecord):
         from .planner import plan_from_observation
         from .privacy import PrivacyFilteredPayload
         pf = PrivacyFilteredPayload(**payload) if isinstance(payload, dict) else payload
+        # Stream D (§8 / Phase 2 H1): the planner must see the live
+        # extension state, not plan browser steps blind. Read the socket
+        # set now (a copy of working_memory — the caller's dict is never
+        # mutated) so build_prompt states it as a trusted directive.
+        wm = dict(working_memory or {})
+        wm["extension_connected"] = bool(getattr(real_hub, "extension_sockets", None))
+        # Stream 1 (B1): the retrieval legs for this task, selected
+        # now from the task's objective + live capability state
+        # (availability verified at selection time — an unavailable
+        # leg is never selected as if available). A browser task
+        # selects the extension leg only; a disconnected extension
+        # selects nothing, and plan_from_observation then refuses
+        # any browser-action plan. Computed here (not left to
+        # plan_from_observation's fallback) so the selection is the
+        # one made at the start of the turn, from this record.
+        try:
+            from .adaptive_retrieval import select_methods_for_task
+
+            _methods, _avail = select_methods_for_task(
+                instruction=instruction,
+                url=getattr(pf, "url", "") or None,
+                interactive=bool(getattr(record, "is_browser_task", False)),
+            )
+            wm["retrieval_methods"] = [m.value for m in _methods]
+            wm["retrieval_availability"] = _avail
+        except Exception:
+            pass
         # exclude_none keeps the WebSocket payload aligned with the TS contract:
         # unset optional params are omitted, never serialized as JSON null.
-        return plan_from_observation(instruction=instruction, payload=pf, provider=provider, history=history, working_memory=working_memory, allowed_domains=(working_memory or {}).get("allowed_domains")).model_dump(by_alias=True, exclude_none=True)
+        return plan_from_observation(instruction=instruction, payload=pf, provider=provider, history=history, working_memory=wm, allowed_domains=(working_memory or {}).get("allowed_domains")).model_dump(by_alias=True, exclude_none=True)
 
     return planner

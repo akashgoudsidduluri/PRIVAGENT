@@ -107,9 +107,20 @@ def test_scheduler_dispatches_task_record_then_detects_change(database, monkeypa
         record.state = "completed"
         record.last_observation = {"url": "https://example.org/product", "pageText": "After", "interactive": []}
     monkeypatch.setattr("app.agentLoop.run_task", fake_run)
-    with db.get_connection(database) as conn:
-        mission = dict(conn.execute("SELECT * FROM monitoring_missions WHERE id=?", (mission_id,)).fetchone())
-    asyncio.run(execute_monitor(mission))
+    # Stream D: this test covers the BROWSER dispatch path (a task record
+    # run through run_task). execute_monitor only takes that path when an
+    # extension is connected; with hub.extension_ws None it takes the
+    # HTTP-check path instead, the fake never runs, and the live fetch of
+    # https://example.org/product 404s. A dummy socket forces the path
+    # under test; the HTTP path is covered by the monitor_check tests.
+    sentinel = object()
+    hub.extension_sockets.append(sentinel)  # type: ignore[arg-type]
+    try:
+        with db.get_connection(database) as conn:
+            mission = dict(conn.execute("SELECT * FROM monitoring_missions WHERE id=?", (mission_id,)).fetchone())
+        asyncio.run(execute_monitor(mission))
+    finally:
+        hub.extension_sockets.remove(sentinel)
     with db.get_connection(database) as conn:
         assert conn.execute("SELECT COUNT(*) FROM monitoring_events WHERE mission_id=?", (mission_id,)).fetchone()[0] == 1
 
@@ -119,6 +130,36 @@ def test_scheduler_dispatches_task_record_then_detects_change(database, monkeypa
 # change — being under it alerts on the first run (the product may
 # already be cheap), then deduplicates while the state is unchanged.
 # ---------------------------------------------------------------------------
+
+def test_broadcast_event_carries_watch_chat_id(database):
+    # Stream D (Stream A §5): the MISSION_EVENT_TRIGGERED envelope and
+    # the monitor outbox row must carry the watch's chat, or the
+    # frontend cannot filter the alert to its home chat.
+    mission_id = _mission()
+    with db.get_connection(database) as conn:
+        conn.execute("UPDATE monitoring_missions SET conversation_id=? WHERE id=?",
+                     ("chat-1", mission_id))
+    assert evaluate_observation(mission_id, {"text": "A"}, observed_at=100, db_path=database) is None
+    event = evaluate_observation(mission_id, {"text": "B"}, observed_at=160, db_path=database)
+    assert event is not None
+
+    class WS:
+        async def send_json(self, value):
+            self.value = value
+    ws = WS()
+    hub.client_sockets.append(ws)
+    try:
+        asyncio.run(broadcast_event(event))
+        assert ws.value["type"] == "MISSION_EVENT_TRIGGERED"
+        assert ws.value["chat_id"] == "chat-1"
+    finally:
+        hub.client_sockets.remove(ws)
+    with db.get_connection(database) as conn:
+        row = conn.execute(
+            "SELECT conversation_id FROM notification_outbox WHERE ref_id=?",
+            (event["id"],)).fetchone()
+    assert row is not None and row["conversation_id"] == "chat-1"
+
 
 def test_below_price_trigger_boundaries():
     from app.change_detector import _triggered

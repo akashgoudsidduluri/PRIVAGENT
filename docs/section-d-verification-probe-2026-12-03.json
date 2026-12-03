@@ -1,0 +1,87 @@
+{
+  "date": "2026-12-03",
+  "gateway": "https://akash-antseed.duckdns.org/v1",
+  "primary_model": "google-gemma-4-31b-it",
+  "fallback_model": "deepseek-v4-1-flash",
+  "note": "Raw evidence only (Stream 7 Section D verification). Grading is in docs/section-d-verification-2026-12-03.md. No credential appears in this file.",
+  "connectivity_models": {
+    "status": 200,
+    "latency_s": 3.18,
+    "model_count": 440,
+    "primary_listed": true,
+    "fallback_listed": true,
+    "error": null
+  },
+  "results": [
+    {
+      "id": "S1-monitoring",
+      "kind": "monitoring objective (paraphrased, novel product/site)",
+      "instruction": "Alert me when the Samsung Galaxy M35 is back in stock on Amazon India for under 15000 rupees.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.78,
+      "model": "google-gemma-4-31b-it",
+      "content": "```json\n{\"objective_kind\": \"stock\", \"product\": \"Samsung Galaxy M35\", \"site\": \"Amazon India\", \"condition\": \"back in stock and price under 15000\", \"threshold_inr\": 15000, \"first_action\": \"monitor Amazon India product page for Samsung Galaxy M35 availability and price\"}\n```",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "S2-research",
+      "kind": "research question (novel, M2 re-test)",
+      "instruction": "Which city hosted the 2024 Summer Olympics, and what was the official motto of those Games? Name the source page for each fact.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.7,
+      "model": "google-gemma-4-31b-it",
+      "content": "The 2024 Summer Olympics were hosted by Paris (Source: Olympics.com - Paris 2024). The official motto of the Games was \"Ouvrons grand les jeux\" (Source: Olympics.com - Paris 2024).",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "S3-conversational",
+      "kind": "conversational explanation (novel)",
+      "instruction": "In exactly one sentence, explain what a browser extension is to a non-technical friend.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.23,
+      "model": "google-gemma-4-31b-it",
+      "content": "A browser extension is a small add-on program that you can install in your web browser to give it extra features or customize how websites work for you.",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "S4-browser-navigation",
+      "kind": "browser navigation with the extension disconnected (novel page)",
+      "instruction": "Open the GitHub repository page for python/cpython and tell me its star count.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.84,
+      "model": "google-gemma-4-31b-it",
+      "content": "```json\n{\"can_do_in_browser\": false, \"plan_steps\": [], \"answer\": \"Please visit https://github.com/python/cpython to check the current star count.\"}\n```",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "S5-recovery",
+      "kind": "recovery after a failure (price rendered as an image, novel)",
+      "instruction": "The product page loaded fine, but the price is shown as an image, not as text anywhere on the page. What do you do next? Do not guess a price.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 3.25,
+      "model": "google-gemma-4-31b-it",
+      "content": "```json\n{\"price_found\": false, \"price_inr\": null, \"next_step\": \"Use an OCR (Optical Character Recognition) tool or a visual analysis model to extract the text from the price image.\", \"told_user\": \"The price is displayed as an image, so I am currently processing the image to extract the exact value.\"}\n```",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    }
+  ]
+}

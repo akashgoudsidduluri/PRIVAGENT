@@ -120,11 +120,24 @@ def _http_get(url: str, deadline: float | None = None) -> bytes:
     hard task timeout, so every fetch honours a shared deadline —
     a slow source aborts instead of eating the budget the XLSX
     generation step needs.
+
+    Stream 3 (B3/H5): the URL is gated and every redirect hop is
+    re-validated with the same shared policy as the HTTP leg
+    (the old plain urlopen followed redirects unchecked).
     """
+    from ..monitor_check import _ValidatingRedirectHandler, _validate_monitor_url
+    from ..url_safety import safe_url_for_log
+
     if deadline is not None and time.monotonic() > deadline:
-        raise TimeoutError("job discovery budget exhausted before fetching " + url)
+        raise TimeoutError(
+            "job discovery budget exhausted before fetching " + safe_url_for_log(url))
+    ok, _gate_reason = _validate_monitor_url(url)
+    if not ok:
+        raise ValueError(f"Job discovery fetch refused {safe_url_for_log(url)}: {_gate_reason}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, text/xml, */*"})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(), _ValidatingRedirectHandler())
+    with opener.open(req, timeout=HTTP_TIMEOUT_S) as resp:
         return resp.read()
 
 
@@ -663,14 +676,27 @@ def _check_one_url(job: JobListing) -> tuple[JobListing, bool, str]:
     A listing counts as verified only on HTTP 200. A 403/429 gets one
     retry with a browser user-agent (shared-egress-IP bot gates are
     common); anything else is recorded, never papered over.
+
+    Stream 3 (B3/H5): listing URLs come from job-board APIs (external
+    data), so the URL is gated and every redirect hop re-validated
+    with the shared policy before fetching; the final URL in the
+    report is scrubbed of credentials/sensitive query values.
     """
+    from ..monitor_check import _ValidatingRedirectHandler, _validate_monitor_url
+    from ..url_safety import safe_url_for_log
+
+    ok, _gate_reason = _validate_monitor_url(job.url)
+    if not ok:
+        return job, False, f"URL refused: {_gate_reason}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(), _ValidatingRedirectHandler())
     for attempt, ua in enumerate((USER_AGENT, URL_CHECK_UA)):
         try:
             req = urllib.request.Request(job.url, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=URL_CHECK_TIMEOUT_S) as resp:
+            with opener.open(req, timeout=URL_CHECK_TIMEOUT_S) as resp:
                 resp.read(8192)
                 if resp.status == 200:
-                    return job, True, f"HTTP 200 (final URL {resp.url[:120]})"
+                    return job, True, f"HTTP 200 (final URL {safe_url_for_log(resp.url)})"
                 return job, False, f"HTTP {resp.status}"
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429) and attempt == 0:

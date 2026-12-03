@@ -35,6 +35,16 @@ from app.website_resolver import WebsiteResolver
 TEST_TOKEN = "test-local-token"
 os.environ["PRIVAGENT_LOCAL_TOKEN"] = TEST_TOKEN
 
+# C2: the suite runs with no real LLM keys, so the planner provider for
+# almost every test is the mock — and it must be an EXPLICIT choice, not
+# the old silent default. Setting NAVIGATOR_PROVIDER=mock here (before
+# any ``app`` import, so config.py computes PROVIDER_EXPLICIT_MOCK=True)
+# opts the whole suite into mock deliberately; a test that needs the
+# no-provider failure instead monkeypatches
+# ``app.config.PROVIDER_EXPLICIT_MOCK`` to False. Production (no such
+# env var) now raises ProviderUnavailable instead of silently mocking.
+os.environ["NAVIGATOR_PROVIDER"] = "mock"
+
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
 

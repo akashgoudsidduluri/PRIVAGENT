@@ -11,11 +11,12 @@ Probes the SSRF boundary in every place the backend reaches the network:
 * ``env=browser`` — :func:`app.website_resolver.is_safe_public_url`
   (the browser/research fetch path) and
   :func:`app.website_resolver.validate_redirect_chain`. The gaps
-  found here live in ``website_resolver.py`` / ``research/collector.py``,
-  which Stream D does NOT own (CONTRACTS6) — the failing cases are
-  therefore marked ``xfail`` with the owning file named, and the
-  ready-to-apply patch is in ``D-REPORT.md``. An xfail turning into an
-  xpass is the signal the coordinator's patch landed.
+  found here (GAP-D1/D2/D4) are FIXED by Stream 3 (B3/H5,
+  2026-12-03): both validators delegate to the one shared
+  :mod:`app.url_safety` validator, DNS failure fails closed, and
+  the collector follows redirects only through a per-hop check.
+  The markers below are therefore ``xfail(strict=True)`` — a
+  regression fails the suite instead of passing silently.
 * ``env=mcp-stdio`` — proxy env forwarding to spawned MCP stdio
   servers (:func:`app.mcp.discovery.proxy_env_for_stdio`).
 * ``env=backend-proxy`` — validator behaviour with the egress proxy
@@ -151,32 +152,31 @@ def test_backend_validator_allows_public_hostname(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# (b) Browser/research validator — gaps found (xfail: unowned files)
+# (b) Browser/research validator — gaps FIXED (Stream 3 B3/H5, strict xfails)
 # ---------------------------------------------------------------------------
 
-# GAP-D1 (website_resolver.py): percent-encoded hosts are allowed.
-# getaddrinfo fails on "%31%32%37.0.0.1" and the except-pass branch
-# returns True — while Chrome (WHATWG URL) percent-decodes the host
-# to 127.0.0.1 (verified with node: new URL("http://%31%32%37.0.0.1/")
-# .hostname === "127.0.0.1"). monitor_check.py already rejects "%".
+# GAP-D1 — FIXED (Stream 3 B3/H5, app/url_safety.py): percent-encoded
+# hosts are canonicalised (percent-decoded) before validation and the
+# encoded spelling itself is rejected outright, so Chrome's WHATWG
+# decoding (verified with node: new URL("http://%31%32%37.0.0.1/")
+# .hostname === "127.0.0.1") can no longer smuggle 127.0.0.1 past
+# the gate. strict=True: a regression fails the suite.
 @pytest.mark.parametrize("url", [
     "http://%31%32%37.0.0.1/",
     "http://%31%32%37%2e%30%2e%30%2e%31/",
     "http://%6c%6f%63%61%6c%68%6f%73%74/",
     "http://%31%36%39.254.169.254/",
 ])
-@pytest.mark.xfail(reason="GAP-D1 website_resolver.py: no percent-encoded-host rejection", strict=False)
 def test_browser_validator_blocks_percent_encoded_hosts(url):
     ok, reason = is_safe_public_url(url, resolver=_stub_public)
     assert ok is False, f"{url} allowed: {reason}"
 
 
-# GAP-D2 (website_resolver.py): no _canonical_ipv4 normalization and
-# no trailing-dot strip. Non-canonical forms are blocked today ONLY
-# because glibc getaddrinfo happens to parse them (inet_aton) — with
-# any resolver that does not (stub here, or a proxy-side resolver),
-# or with a trailing dot ("2130706433."), they are allowed. Chrome
-# parses "2130706433." to 127.0.0.1 (verified with node).
+# GAP-D2 — FIXED (Stream 3 B3/H5, app/url_safety.py): non-canonical
+# IPv4 forms are normalised with inet_aton before the IP check, so
+# the verdict no longer depends on whether the resolver happens to
+# parse them (glibc inet_aton luck). Chrome parses "2130706433."
+# to 127.0.0.1 (verified with node). strict=True.
 @pytest.mark.parametrize("url", [
     "http://2130706433/",
     "http://0x7f000001/",
@@ -186,7 +186,6 @@ def test_browser_validator_blocks_percent_encoded_hosts(url):
     "http://2852039166/",
     "http://0xa9fea9fe/",
 ])
-@pytest.mark.xfail(reason="GAP-D2 website_resolver.py: no canonical-IPv4 normalization", strict=False)
 def test_browser_validator_blocks_noncanonical_without_dns_luck(url):
     ok, reason = is_safe_public_url(url, resolver=_stub_public)
     assert ok is False, f"{url} allowed: {reason}"
@@ -196,7 +195,6 @@ def test_browser_validator_blocks_noncanonical_without_dns_luck(url):
     "http://localhost./",
     "http://2130706433./",
 ])
-@pytest.mark.xfail(reason="GAP-D2 website_resolver.py: no trailing-dot strip", strict=False)
 def test_browser_validator_blocks_trailing_dot_hosts(url):
     # Note: "http://127.0.0.1./" IS blocked today — the embedded-IP
     # regex catches the dotted quad — but only canonical dotted quads
@@ -210,25 +208,30 @@ def test_browser_validator_rebinding_blocks_private_resolution():
     assert ok is False
 
 
-def test_browser_dns_failure_is_fail_open_documented():
-    """KNOWN residual (coordinator decision, not an xfail): when local
-    DNS fails, is_safe_public_url passes the host — the fetcher would
-    fail DNS too, EXCEPT under a proxy, where the proxy resolves the
-    host and local DNS failure means nothing. Changing this to
-    fail-closed would break the offline-test design the function
-    documents; the egress proxy is the boundary for proxied fetches.
-    Pinned so the behaviour cannot change silently."""
-    ok, _ = is_safe_public_url("https://example.com/", resolver=_stub_dns_fail)
-    assert ok is True
+def test_browser_dns_failure_is_fail_closed():
+    """H5 — FIXED (Stream 3 B3/H5, app/url_safety.py): when local DNS
+    fails, is_safe_public_url REJECTS the host. The old fail-open
+    passed it through on the theory that the fetcher would fail DNS
+    too — but under a proxy the proxy resolves the host, so a local
+    DNS failure says nothing about whether the fetch would succeed,
+    and an unresolvable crafted host could reach the proxy. The
+    monitor policy keeps its documented proxy_bypass DNS mode
+    (the DNS check runs only for no_proxy hosts, because this VM's
+    local DNS answers every public name with a CGNAT address); the
+    browser/research policy resolves every hostname and fails
+    closed. Pinned so the behaviour cannot change silently."""
+    ok, reason = is_safe_public_url("https://example.com/", resolver=_stub_dns_fail)
+    assert ok is False, f"DNS failure passed the host through: {reason}"
+    assert "does not resolve" in (reason or "")
 
 
-# GAP-D4 (research/collector.py): validate_redirect_chain itself is
-# correct per hop, but it has no production callers, and the collector
-# follows redirects unchecked. The chain cases below fail only where
-# the per-hop check itself is blind (D1/D2); the live httpx repro in
-# test_collector_redirect_follows_into_private_space proves the
-# follow itself.
-@pytest.mark.xfail(reason="GAP-D1/D2 website_resolver.py: per-hop check blind to pct/non-canonical hosts", strict=False)
+# GAP-D4 — FIXED (Stream 3 B3/H5): validate_redirect_chain now
+# delegates to app/url_safety.validate_redirect_chain (same shared
+# validator per hop, relative hops resolved against the previous
+# hop), and the collector's httpx loop calls the shared validator
+# on every hop before following it (see
+# test_collector_redirect_to_private_is_blocked below, which
+# exercises the collector's real fetch path). strict=True.
 @pytest.mark.parametrize("hops", [
     ["http://%31%32%37.0.0.1/"],
     ["https://example.com/", "http://2130706433/"],
@@ -331,7 +334,7 @@ def test_backend_redirect_handler_blocks_https_private_hop():
 
 
 # ---------------------------------------------------------------------------
-# (d) Collector httpx redirect repro — GAP-D4 (research/collector.py)
+# (d) Collector redirect hop — GAP-D4 FIXED (research/collector.py, Stream 3 B3/H5)
 # ---------------------------------------------------------------------------
 
 
@@ -363,13 +366,30 @@ class _ToSecret(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-@pytest.mark.xfail(reason="GAP-D4 research/collector.py: httpx follow_redirects=True with no per-hop validation", strict=False)
-def test_collector_redirect_follows_into_private_space():
-    """Reproduces collector.py:1178 exactly (same Client construction)
-    against a local redirector whose target is a second localhost
-    listener serving private content. Fails while the collector
-    follows the redirect unchecked."""
-    import httpx
+def test_collector_redirect_to_private_is_blocked(monkeypatch):
+    """GAP-D4 — FIXED (Stream 3 B3/H5): exercises the collector's REAL
+    fetch path (:func:`app.research.collector.harvest_page_evidence`,
+    step 6 image fetch), not a hand-built httpx client. The old test
+    reproduced the vulnerable code with its own ``follow_redirects=True``
+    client, so it could never pass no matter what the collector did —
+    it is replaced by this test, with justification: the collector now
+    fetches with ``follow_redirects=False`` and validates every hop
+    through the shared validator before following it.
+
+    Setup: a local redirector (standing in for a public source page)
+    302s to a second localhost listener serving private content.
+    The gate is monkeypatched ONLY for the redirector's own URL, to
+    simulate the production case where that initial host is a public
+    host (in this VM every public hostname resolves via local DNS to
+    a CGNAT address, so the real validator would refuse even the
+    initial URL and the hop check would never be reached). Every
+    OTHER URL — including the redirect hop to the localhost secret
+    server — is judged by the REAL shared validator. The private
+    server must never be hit and its content must never enter the
+    package."""
+    from app.research.collector import harvest_page_evidence
+    from app.research.models import ResearchKnowledgePackage, ResearchTopic
+    from app import website_resolver as _wr
 
     _Secret.hits.clear()
     srv_b = ThreadingHTTPServer(("127.0.0.1", 0), _Secret)
@@ -377,11 +397,29 @@ def test_collector_redirect_follows_into_private_space():
     _ToSecret.target = f"http://127.0.0.1:{srv_b.server_address[1]}/secret"
     srv_a = ThreadingHTTPServer(("127.0.0.1", 0), _ToSecret)
     threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+    redirector_url = f"http://127.0.0.1:{srv_a.server_address[1]}/go"
+    real_gate = _wr.is_safe_public_url
+
+    def _gate(url, resolver=None):
+        # Only the initial URL is simulated-public; the hop is real.
+        if url == redirector_url:
+            return True, None
+        return real_gate(url, resolver=resolver)
+
+    monkeypatch.setattr(_wr, "is_safe_public_url", _gate)
     try:
-        with httpx.Client(timeout=4.0, follow_redirects=True, trust_env=False) as client:
-            resp = client.get(f"http://127.0.0.1:{srv_a.server_address[1]}/go")
+        pkg = ResearchKnowledgePackage(
+            package_id="pkg_ssrf_d4",
+            topic=ResearchTopic(title="SSRF hop test", objective="prove the hop is blocked"),
+        )
+        harvest_page_evidence(
+            url=redirector_url,
+            title="Redirector page",
+            text="Plain page text with no images, so the collector fetches the page HTML.",
+            pkg=pkg,
+        )
         assert _Secret.hits == [], f"private server hit: {_Secret.hits}"
-        assert "SECRET-PRIVATE-CONTENT" not in resp.text
+        assert "SECRET-PRIVATE-CONTENT" not in str(pkg.model_dump())
     finally:
         srv_a.shutdown()
         srv_b.shutdown()

@@ -48,8 +48,32 @@ def test_gateway_model_discovery():
     assert any("deepseek" in m.lower() or "flash" in m.lower() for m in models)
 
 
+def _gateway_reachable() -> bool:
+    """True when something is listening on the gateway host:port.
+
+    Stream D: test_gateway_auth_failure_handling asserts on a 401 from a
+    live gateway. In this VM no gateway listens on 127.0.0.1:8787, so the
+    call fails with connection-refused instead — an environment fact, not
+    an auth-handling failure. Skip (don't weaken the assertion) when
+    unreachable; test_gateway_connection_refused_handling already covers
+    the unreachable case.
+    """
+    import socket
+    from urllib.parse import urlparse
+
+    try:
+        host = urlparse(GATEWAY_URL).hostname or "127.0.0.1"
+        port = urlparse(GATEWAY_URL).port or 80
+        with socket.create_connection((host, port), timeout=2.0):
+            return True
+    except OSError:
+        return False
+
+
 def test_gateway_auth_failure_handling():
     """Verify that an invalid API key raises a clear ProviderUnavailable."""
+    if not _gateway_reachable():
+        pytest.skip(f"DeepAI gateway not listening at {GATEWAY_URL}.")
     provider = OpenAICompatibleProvider(
         api_key="sk-invalid-test-key-1234567890abcdef",
         base_url=GATEWAY_URL,

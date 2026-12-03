@@ -14,8 +14,55 @@
  *   2. Open the workspace once; on the first 401 the UI prompts for
  *      the token and stores it in localStorage. Paste it there.
  * The token lives in localStorage under `privagentLocalToken` and is
- * sent only to http://localhost:8000.
+ * sent only to the configured backend base (see getApiBase).
  */
+
+/**
+ * Backend base URL — configurable, default preserves laptop behaviour.
+ * The UI used to hardcode http://localhost:8000 in every module, which
+ * broke any install whose backend runs on another port (the VM: :8000
+ * is the Eclipse server, PrivAgent runs on :8001 — every workspace
+ * call failed CORS against Eclipse and the UI showed "Backend
+ * unreachable"). Operator override (Settings overlay → Connection,
+ * or devtools console, then reload):
+ *   localStorage.setItem("privagentApiBase", "http://127.0.0.1:8001")
+ * Read once per page load; an invalid value falls back to the default.
+ */
+export const DEFAULT_API_BASE = "http://localhost:8000";
+export function getApiBase(): string {
+  try {
+    const raw = window.localStorage.getItem("privagentApiBase");
+    if (raw) {
+      const base = raw.trim().replace(/\/+$/, "");
+      if (/^https?:\/\/[^/]+$/.test(base)) return base;
+    }
+  } catch { /* fall through to default */ }
+  return DEFAULT_API_BASE;
+}
+export const API = getApiBase();
+
+/**
+ * Store a new backend base URL (M6: visible Connection setting in the
+ * UI, not console-only). The base is not a secret — localStorage is
+ * fine for it. Returns false and stores nothing for an invalid value.
+ * Takes effect on the next page load (`API` is read once per load),
+ * so the caller reloads after a successful save.
+ */
+export function setApiBase(raw: string): boolean {
+  const base = (raw || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^/]+$/.test(base)) return false;
+  try {
+    window.localStorage.setItem("privagentApiBase", base);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/** WebSocket base derived from the configured API base. */
+export function wsBase(): string {
+  return API.replace(/^http/, "ws");
+}
 
 export const TOKEN_STORAGE_KEY = "privagentLocalToken";
 
@@ -101,12 +148,20 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   return res;
 }
 
-/** Append ?token= to a backend WebSocket URL when a token is stored. */
-export function wsUrl(base: string): string {
+/**
+ * WebSocket auth (L1): the operator token travels as a
+ * Sec-WebSocket-Protocol value, never in the URL query string
+ * (?token= now exists only for artifact GETs — see artifactUrl).
+ * Browsers cannot set an Authorization header on a WebSocket
+ * handshake, so the token is offered as the second subprotocol value
+ * after the fixed marker: the backend checks it but selects only the
+ * marker, so the token is never reflected in the handshake response.
+ * The operator token is hex, which is a valid subprotocol token.
+ */
+export const WS_SUBPROTOCOL = "privagent.v1";
+export function wsProtocols(): string[] | undefined {
   const token = getToken();
-  if (!token) return base;
-  const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}token=${encodeURIComponent(token)}`;
+  return token ? [WS_SUBPROTOCOL, token] : undefined;
 }
 
 /**

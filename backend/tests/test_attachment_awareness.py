@@ -169,3 +169,32 @@ def test_checkpoint_does_not_persist_attachment_name(tmp_path, monkeypatch):
     assert working_memory.get("attachment") == {"fileName": "secret-report.pdf", "kind": "pdf"}, (
         "checkpointing mutated the live working_memory"
     )
+
+
+def test_build_prompt_shows_learned_procedure_to_planner():
+    # Stream D (Stream B gap, resolved by inspection): _memory_fast_path
+    # stashes a recalled procedure into initial_memory under
+    # "agent_memory_procedure". build_prompt renders every un-named
+    # working-memory key generically as <working-memory> JSON, so the
+    # procedure IS shown to the planner — no dedicated block needed.
+    # This test pins that placement decision: if the generic dump ever
+    # drops unknown keys, the procedure head start silently vanishes.
+    proc = {
+        "key": "open leetcode",
+        "site": "leetcode.com",
+        "steps": [{"action": "navigate", "url": "https://leetcode.com"}],
+        "params": ["username"],
+        "source": "procedural",
+        "confidence": 0.9,
+    }
+    prompt = build_prompt(
+        "Open LeetCode",
+        _payload(),
+        [],
+        working_memory={"agent_memory_procedure": proc},
+    )
+    assert "agent_memory_procedure" in prompt
+    assert "leetcode.com" in prompt
+    assert "navigate" in prompt
+    # ...and it is labelled untrusted, like all working memory.
+    assert 'untrusted="true"' in prompt

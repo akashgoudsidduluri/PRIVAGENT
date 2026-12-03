@@ -254,9 +254,12 @@ def test_provider_for_config_local_first_prefers_ollama(monkeypatch):
 
 def test_provider_for_config_default_chain_unchanged(monkeypatch):
     # Without any ollama flag, the default chain is untouched: with no
-    # keys configured the provider is still the mock.
+    # keys configured and mock EXPLICITLY selected, the provider is
+    # still the mock. (C2: a non-explicit "mock" with no keys raises
+    # ProviderUnavailable instead — see test_provider_no_silent_mock.)
     provider_settings.reset_for_tests()
     monkeypatch.setattr("app.config.PROVIDER", "mock")
+    monkeypatch.setattr("app.config.PROVIDER_EXPLICIT_MOCK", True)
     monkeypatch.setattr("app.config.PLANNER_LOCAL_ONLY", False)
     monkeypatch.setattr("app.config.PLANNER_LOCAL_FIRST", False)
     from app.providers.mock import MockProvider
@@ -310,6 +313,7 @@ def test_skip_ollama_fallback_guard(monkeypatch):
     # without re-entering Ollama (no infinite recursion).
     provider_settings.reset_for_tests()
     monkeypatch.setattr("app.config.PROVIDER", "mock")
+    monkeypatch.setattr("app.config.PROVIDER_EXPLICIT_MOCK", True)
     monkeypatch.setattr("app.config.PLANNER_LOCAL_ONLY", False)
     monkeypatch.setattr("app.config.PLANNER_LOCAL_FIRST", True)
     from app.providers.mock import MockProvider

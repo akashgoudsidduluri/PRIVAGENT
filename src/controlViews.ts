@@ -1,7 +1,8 @@
 import { escapeHtml, safeImageSrc } from './sanitize';
-import { apiFetch, artifactUrl } from './auth';
+import { apiFetch, artifactUrl, API } from './auth';
 
-const API = 'http://localhost:8000';
+// API base comes from ./auth (localStorage privagentApiBase override,
+// default http://localhost:8000).
 const safe = (value: unknown) => escapeHtml(String(value ?? ''));
 const empty = (title: string, message: string) => '<div class="cc-empty"><span>◇</span><h3>' + title + '</h3><p>' + message + '</p></div>';
 const card = (title: string, body: string, label = 'LOCAL RUNTIME') => '<section class="cc-card"><div class="cc-card-heading"><h2>' + title + '</h2><span class="eyebrow">' + label + '</span></div>' + body + '</section>';
@@ -64,16 +65,41 @@ let emailTimerInterval: number | undefined;
 
 export async function mountControlView(index: number, content: HTMLElement, isCurrent: () => boolean): Promise<void> {
   if (!content.children.length) {
-    content.innerHTML = empty('Reading local runtime…', 'Connecting to localhost:8000');
+    content.innerHTML = empty('Reading local runtime…', 'Connecting to ' + safe(API));
   }
   try {
     if (index === 0) {
-      const [health, chats, missions] = await Promise.all([request('/api/health'), request('/api/chats'), request('/api/control/missions')]);
+      const [health, chats, missions, scheduled] = await Promise.all([request('/api/health'), request('/api/chats'), request('/api/control/missions'), request('/api/scheduled').catch(() => ({ jobs: [] }))]);
       if (!isCurrent()) return;
       const active = missions.filter((m: any) => m.status === 'active').length;
+      const jobs = (scheduled?.jobs || []) as any[];
+      const activeJobs = jobs.filter((j: any) => j.status === 'active').length;
+      const chatTitle = (id: string | null | undefined) => {
+        if (!id) return 'unknown chat';
+        const c = (chats as any[]).find((x: any) => x.id === id);
+        return c ? c.title : 'chat ' + String(id).slice(0, 8) + '…';
+      };
+      const jobRows = jobs.map((j: any) => {
+        const freq = j.schedule_kind === 'interval' && j.interval_seconds
+          ? 'Every ' + (j.interval_seconds >= 3600 ? Math.round(j.interval_seconds / 3600) + 'h' : Math.round(j.interval_seconds / 60) + 'm')
+          : (j.schedule || j.schedule_kind || '');
+        return '<article class="cc-row"><div><small>' + safe(freq) + ' · next run ' + safe(j.next_run_ist || '—') + ' · in chat: ' + safe(chatTitle(j.conversation_id)) + '</small><h3>' + safe(j.objective || j.instruction || '') + '</h3><p>' + safe(j.last_run_summary || j.status || '') + '</p></div><div style="display:flex;gap:6px;align-items:center">' + tag(j.status) +
+          (j.status === 'active'
+            ? '<button class="cc-button cc-button--outline" data-pause-job="' + safe(j.id) + '">Pause</button>'
+            : '<button class="cc-button cc-button--outline" data-resume-job="' + safe(j.id) + '">Resume</button>') +
+          '<button class="cc-button cc-button--outline" data-delete-job="' + safe(j.id) + '">Delete</button></div></article>';
+      }).join('');
+      // Stream A (Muse-style side panel): every scheduled task —
+      // what it does, how often, next run, and WHICH CHAT created it
+      // (conversation_id). Pause/resume/delete here; results go back
+      // to that chat and to the Activity (Today) feed.
       content.innerHTML = '<div class="cc-hero"><div><span class="eyebrow">LESS FRICTION · MORE OVERSIGHT</span><h2>Your next move,<br><em>orchestrated.</em></h2><p>Research, navigate and build with a visible path from intent to verified evidence.</p><a class="cc-button" href="#agent-workspace">Launch workspace ↗</a></div><div class="orbit-art" aria-hidden="true"><i></i><i></i><i></i><strong>P<span>•</span></strong><small>INTENT → EVIDENCE</small></div></div>' +
-        '<div class="cc-grid cc-metrics">' + card('Browser relay', '<strong class="cc-number">' + (health.extensionConnected ? 'Online' : 'Offline') + '</strong><p>Live backend health</p>') + card('Mission history', '<strong class="cc-number">' + chats.length + '</strong><p>Persisted conversations</p>') + card('Active monitors', '<strong class="cc-number">' + active + '</strong><p>Of ' + missions.length + ' saved missions</p>') + '</div>' +
-        card('Recent work', chats.slice(0, 5).map((c: any) => '<article class="cc-row"><div><h3>' + safe(c.title) + '</h3><p>' + safe(c.status) + '</p></div><a class="cc-button cc-button--outline" href="#agent-workspace">Open workspace ↗</a></article>').join('') || empty('Your canvas is clear', 'Start a mission to see its trace here.'), 'MISSION JOURNAL');
+        '<div class="cc-grid cc-metrics">' + card('Browser relay', '<strong class="cc-number">' + (health.extensionConnected ? 'Online' : 'Offline') + '</strong><p>Live backend health</p>') + card('Mission history', '<strong class="cc-number">' + chats.length + '</strong><p>Persisted conversations</p>') + card('Active monitors', '<strong class="cc-number">' + active + '</strong><p>Of ' + missions.length + ' saved missions</p>') + card('Scheduled tasks', '<strong class="cc-number">' + activeJobs + '</strong><p>Of ' + jobs.length + ' scheduled tasks</p>') + '</div>' +
+        card('Recent work', chats.slice(0, 5).map((c: any) => '<article class="cc-row"><div><h3>' + safe(c.title) + '</h3><p>' + safe(c.status) + '</p></div><a class="cc-button cc-button--outline" href="#agent-workspace">Open workspace ↗</a></article>').join('') || empty('Your canvas is clear', 'Start a mission to see its trace here.'), 'MISSION JOURNAL') +
+        card('Scheduled tasks', jobRows || empty('No scheduled tasks yet', 'Tell the agent in chat, e.g. "check this price every 30 minutes", and the task appears here with its home chat.'), 'SIDE PANEL');
+      content.querySelectorAll<HTMLButtonElement>('[data-pause-job]').forEach(b => b.onclick = async () => { try { await request('/api/scheduled/' + encodeURIComponent(b.dataset.pauseJob || ''), jsonOptions('PATCH', { status: 'paused' })); rerender(); } catch (err) { showError(content, err); } });
+      content.querySelectorAll<HTMLButtonElement>('[data-resume-job]').forEach(b => b.onclick = async () => { try { await request('/api/scheduled/' + encodeURIComponent(b.dataset.resumeJob || ''), jsonOptions('PATCH', { status: 'active' })); rerender(); } catch (err) { showError(content, err); } });
+      content.querySelectorAll<HTMLButtonElement>('[data-delete-job]').forEach(b => b.onclick = async () => { try { await request('/api/scheduled/' + encodeURIComponent(b.dataset.deleteJob || ''), { method: 'DELETE' }); rerender(); } catch (err) { showError(content, err); } });
     }
     // Monitoring is chat-only (2026-11-18): there is no monitor form
     // or scheduled-missions page anymore. A watch is created by telling
@@ -95,37 +121,45 @@ export async function mountControlView(index: number, content: HTMLElement, isCu
         slack: 'Slack · Conversations',
         github: 'GitHub · Repositories',
       };
+      // H3: redirect URIs are derived from the frontend's configured
+      // API base (API = getApiBase() in ./auth), never hardcoded to
+      // :8000 — on a :8001 backend the provider must redirect to the
+      // port the backend actually listens on, or the callback 404s.
       const guides: Record<string, { title: string; link: string; linkText: string; redirect: string; scopes: string }> = {
         google: {
           title: 'Google Cloud Setup Guide',
           link: 'https://console.cloud.google.com/apis/credentials',
           linkText: 'Google Cloud Console (Credentials)',
-          redirect: 'http://localhost:8000/api/connectors/google/callback',
+          redirect: API + '/api/connectors/google/callback',
           scopes: 'Gmail API, Google Calendar API, Google Drive API',
         },
         microsoft: {
           title: 'Microsoft Azure Setup Guide',
           link: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
           linkText: 'Azure Portal (App Registrations)',
-          redirect: 'http://localhost:8000/api/connectors/microsoft/callback',
+          redirect: API + '/api/connectors/microsoft/callback',
           scopes: 'Mail.ReadWrite, Calendars.ReadWrite',
         },
         slack: {
           title: 'Slack App Setup Guide',
           link: 'https://api.slack.com/apps',
           linkText: 'Slack API Console',
-          redirect: 'http://localhost:8000/api/connectors/slack/callback',
+          redirect: API + '/api/connectors/slack/callback',
           scopes: 'channels:read, chat:write',
         },
         github: {
           title: 'GitHub OAuth Setup Guide',
           link: 'https://github.com/settings/developers',
           linkText: 'GitHub Developer Settings',
-          redirect: 'http://localhost:8000/api/connectors/github/callback',
+          redirect: API + '/api/connectors/github/callback',
           scopes: 'repo',
         },
       };
 
+      // D3: the setup form opens by default when a token is stored
+      // but the client credentials are missing — that is the one state
+      // where the user must type something (the old ternary evaluated
+      // to 'none' on both branches, so the form was always hidden).
       content.innerHTML = '<div class="cc-grid cc-provider-grid">' + providers.map((p: any) => {
         const guide = guides[p.provider] || guides.google;
         return card(names[p.provider] || safe(p.provider),
@@ -137,11 +171,19 @@ export async function mountControlView(index: number, content: HTMLElement, isCu
           tag(p.connected ? 'Connected' : p.configured ? 'Token Expired / Disconnected' : 'Setup Required') +
           (p.connected
             ? '<button class="cc-button cc-button--outline" disabled style="color:#8cf2ac;border-color:#357a53">✓ Connected</button>'
-            : '<button class="cc-button" data-toggle-guide="' + safe(p.provider) + '">Setup / Reconnect ⚙</button>') +
+            : (p.configured && !p.connected && p.client_configured
+              // D3: dead-token reconnect — the client credentials are
+              // already stored, so one click re-starts the Google
+              // authorization (data-connect -> POST /start). The old
+              // UI had no such button: the data-connect handler was
+              // dead code and the only path forced re-pasting secrets.
+              ? '<button class="cc-button" data-connect="' + safe(p.provider) + '">Reconnect ↗</button>'
+                + '<button class="cc-button cc-button--outline" data-toggle-guide="' + safe(p.provider) + '">Setup ⚙</button>'
+              : '<button class="cc-button" data-toggle-guide="' + safe(p.provider) + '">Setup / Reconnect ⚙</button>')) +
           (p.connected ? button('Disconnect', 'disconnect', p.provider) : '') +
           (p.connected && (p.provider === 'google' || p.provider === 'microsoft') ? '<a class="cc-button" href="#email-intelligence">Monitor Inbox ✉</a>' : '') +
           '</div>' +
-          '<div class="cc-provider-form" id="form-' + safe(p.provider) + '" style="display:' + (!p.configured && !p.connected ? 'none' : 'none') + ';margin-top:14px;padding:14px;border:1px solid #3a3a3a;border-radius:8px;background:#141414;">' +
+          '<div class="cc-provider-form" id="form-' + safe(p.provider) + '" style="display:' + (p.configured && !p.connected && !p.client_configured ? 'block' : 'none') + ';margin-top:14px;padding:14px;border:1px solid #3a3a3a;border-radius:8px;background:#141414;">' +
           '<h4 style="margin:0 0 8px;color:#eee;font-size:13px">⚡ ' + safe(guide.title) + '</h4>' +
           '<ol style="margin:0 0 12px;padding-left:18px;font-size:12px;color:#aaa;line-height:1.6">' +
           '<li>Open <a href="' + safe(guide.link) + '" target="_blank" rel="noopener" style="color:#8cf2ac;text-decoration:underline">' + safe(guide.linkText) + ' ↗</a>.</li>' +
@@ -171,7 +213,7 @@ export async function mountControlView(index: number, content: HTMLElement, isCu
           '<button class="cc-button cc-button--outline" data-toggle-guide="' + safe(p.provider) + '">Cancel</button>' +
           '</div></div>', 'NATIVE CONNECTION');
       }).join('') +
-      '</div><p class="cc-note">Credentials are saved locally in your backend .env file and never transmitted to external servers.</p>';
+      '</div><p class="cc-note">Credentials are saved locally in the backend encrypted store and never transmitted to external servers.</p>';
 
       content.querySelectorAll<HTMLButtonElement>('[data-toggle-guide]').forEach(b => b.onclick = () => {
         const prov = b.dataset.toggleGuide;
@@ -751,6 +793,8 @@ export async function mountActivity(content: HTMLElement, isCurrent: () => boole
   try {
     const receipts = await request('/api/control/activity');
     if (!isCurrent()) return;
-    audit.innerHTML = card('Cross-channel activity', receipts.map((r: any) => '<article class="cc-row"><div><small>' + safe(r.type) + ' · ' + new Date(r.at * 1000).toLocaleString() + '</small><h3>' + safe(r.title) + '</h3><p>' + safe(r.detail) + '</p></div>' + tag(r.status) + '</article>').join('') || empty('No action receipts yet', 'Browser, MCP and monitoring activity will appear here.'), 'LOCAL AUDIT');
+    // Stream A: scheduled rows carry chat_id (which chat the result
+    // went to); quiet rows are no-change checks, shown not toasted.
+    audit.innerHTML = card('Cross-channel activity', receipts.map((r: any) => '<article class="cc-row"><div><small>' + safe(r.type) + ' · ' + new Date(r.at * 1000).toLocaleString() + (r.chat_id ? ' · in chat ' + safe(String(r.chat_id).slice(0, 8)) + '…' : '') + '</small><h3>' + safe(r.title) + '</h3><p>' + safe(r.detail) + '</p></div>' + tag(r.status) + '</article>').join('') || empty('No action receipts yet', 'Browser, MCP and monitoring activity will appear here.'), 'LOCAL AUDIT');
   } catch (error) { if (isCurrent()) audit.innerHTML = empty('Audit unavailable', safe(error)); }
 }

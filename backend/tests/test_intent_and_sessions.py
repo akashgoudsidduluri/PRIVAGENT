@@ -143,7 +143,11 @@ async def test_conversational_prompts_execution_zero_browser_actions(monkeypatch
     messages = db.get_messages(chat_id)
     assert len(messages) >= 2
     assert messages[-1]["role"] == "agent"
-    assert messages[-1]["evidence"] == "conversational"
+    # Stream F memory-first fast path: a known topic/site is now
+    # answered from agent memory (evidence "agent_memory") instead
+    # of the conversational model path — still zero browser actions
+    # and still a substantive answer; both serving paths are valid.
+    assert messages[-1]["evidence"] in {"conversational", "agent_memory"}
 
 
 @pytest.mark.asyncio
@@ -194,7 +198,11 @@ async def test_non_browser_task_execution_zero_browser_actions(monkeypatch):
     messages = db.get_messages(chat_id)
     assert len(messages) >= 2
     assert messages[-1]["role"] == "agent"
-    assert messages[-1]["evidence"] == "conversational"
+    # Stream F memory-first fast path: a known topic/site is now
+    # answered from agent memory (evidence "agent_memory") instead
+    # of the conversational model path — still zero browser actions
+    # and still a substantive answer; both serving paths are valid.
+    assert messages[-1]["evidence"] in {"conversational", "agent_memory"}
 
 
 # ---------------------------------------------------------------------------

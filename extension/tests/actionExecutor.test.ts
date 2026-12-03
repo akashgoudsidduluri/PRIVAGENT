@@ -764,6 +764,66 @@ describe("takeover mode (Task 4)", () => {
     );
     expect(result.ok).toBe(true);
   });
+
+  it("takeover in one session does not block another session (Stream D)", async () => {
+    vi.stubGlobal("chrome", {
+      tabs: {
+        query: vi.fn(async () => []),
+        create: vi.fn(async () => ({ id: 61, url: "about:blank" })),
+        get: vi.fn(async (id: number) => ({ id, url: "about:blank", title: "", windowId: 1, active: true, status: "complete" })),
+        update: vi.fn(async () => ({})),
+      },
+      scripting: { executeScript: vi.fn() },
+    });
+    await initSession({ sessionId: "sess-b" });
+    try {
+      setTakeoverActive(true, "sess-a");
+      expect(isTakeoverActive("sess-a")).toBe(true);
+      expect(isTakeoverActive("sess-b")).toBe(false);
+      expect(isTakeoverActive()).toBe(true);
+      const blocked = await executeAction(
+        { type: "observe", risk: "read", verify: "fresh observation", timeoutMs: 5000, sessionId: "sess-a" } as BrowserAction,
+        "task-a",
+      );
+      expect(blocked.ok).toBe(false);
+      expect(blocked.error?.code).toBe("TAKEOVER_ACTIVE");
+      const allowed = await executeAction(
+        { type: "observe", risk: "read", verify: "fresh observation", timeoutMs: 5000, sessionId: "sess-b" } as BrowserAction,
+        "task-b",
+      );
+      expect(allowed.ok).toBe(true);
+    } finally {
+      setTakeoverActive(false, "sess-a");
+      extensionSessions.delete("sess-b");
+    }
+    expect(isTakeoverActive("sess-a")).toBe(false);
+    expect(isTakeoverActive()).toBe(false);
+  });
+
+  it("global takeover (no session id) still blocks every session (Stream D)", async () => {
+    vi.stubGlobal("chrome", {
+      tabs: {
+        query: vi.fn(async () => []),
+        create: vi.fn(async () => ({ id: 62, url: "about:blank" })),
+        get: vi.fn(async (id: number) => ({ id, url: "about:blank", title: "", windowId: 1, active: true, status: "complete" })),
+        update: vi.fn(async () => ({})),
+      },
+      scripting: { executeScript: vi.fn() },
+    });
+    await initSession({ sessionId: "sess-c" });
+    try {
+      setTakeoverActive(true);
+      const blocked = await executeAction(
+        { type: "observe", risk: "read", verify: "fresh observation", timeoutMs: 5000, sessionId: "sess-c" } as BrowserAction,
+        "task-c",
+      );
+      expect(blocked.ok).toBe(false);
+      expect(blocked.error?.code).toBe("TAKEOVER_ACTIVE");
+    } finally {
+      setTakeoverActive(false);
+      extensionSessions.delete("sess-c");
+    }
+  });
 });
 
 describe("switch_tab (Task 9)", () => {

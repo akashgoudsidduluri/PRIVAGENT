@@ -16,7 +16,7 @@ rather than moved.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Optional
 
 __all__ = [
     "_await_takeover",
@@ -89,21 +89,30 @@ def request_resume(task_id: str) -> None:
         event.set()
 
 
-async def _notify_extension_takeover(ext_hub: Any, task_id: str, active: bool) -> None:
+async def _notify_extension_takeover(ext_hub: Any, task_id: str, active: bool,
+                                   session_id: Optional[str] = None) -> None:
     """Tell the extension takeover started/ended (best effort).
 
     The extension stops observing and screenshotting while takeover is
     active. Fake hubs in tests have no ``notify_extension`` — that is
     fine, the backend loop is the authoritative gate.
+
+    Stream D: the message carries the browser session id when known,
+    so the extension can scope the takeover to that session instead
+    of blocking every task (the old global flag). Without a session
+    id the extension falls back to the global flag.
     """
     notify = getattr(ext_hub, "notify_extension", None)
     if notify is None:
         return
     try:
-        result = notify({
+        message: dict[str, Any] = {
             "type": "TAKEOVER_START" if active else "TAKEOVER_END",
             "taskId": task_id,
-        })
+        }
+        if session_id:
+            message["sessionId"] = session_id
+        result = notify(message)
         if asyncio.iscoroutine(result):
             await result
     except Exception:

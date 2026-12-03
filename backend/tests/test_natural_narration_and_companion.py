@@ -182,18 +182,26 @@ async def test_email_dispatch_execution_when_connected(monkeypatch):
     assert "Connected Account" in resp
 
 
-def test_restore_companion_query_execution_and_capability(monkeypatch):
+def test_restore_companion_query_execution_and_capability(monkeypatch, tmp_path):
     from app.email_intelligence.companion_queries import is_email_companion_query, answer_email_companion_query
     from app import db
+
+    # Stream D: capability questions (part 1) are stateless and must
+    # answer with NO mission configured; restore execution (part 2) and
+    # the start command are mission-scoped actions, so they need a real
+    # mission row. Use an isolated tmp DB for both (never the shared
+    # default DB) and create the mission only after part 1.
+    db_path = str(tmp_path / "companion.sqlite3")
 
     # 1. Capability check
     cap_query = "are you capable of restoring last deleted mail?"
     assert is_email_companion_query(cap_query) is True
-    ans = answer_email_companion_query(cap_query)
+    ans = answer_email_companion_query(cap_query, db_path=db_path)
     assert ans["answered"] is True
     assert "Reversible Trash" in ans["text"]
 
-    # 2. Execution check when mock connected
+    # 2. Execution check when mock connected (mission now exists)
+    db.create_email_mission("user@test.org", db_path=db_path)
     from app.connectors.oauth import oauth_manager
     monkeypatch.setattr(oauth_manager, "verify_connection", lambda p: {"connected": True, "account": "user@test.org"})
 
@@ -212,7 +220,7 @@ def test_restore_companion_query_execution_and_capability(monkeypatch):
 
     exec_query = "then restore lastly deleted mail"
     assert is_email_companion_query(exec_query) is True
-    res = answer_email_companion_query(exec_query)
+    res = answer_email_companion_query(exec_query, db_path=db_path)
     assert res["answered"] is True
     assert "Successfully Restored Email" in res["text"] or "Restored Email from Trash to Inbox" in res["text"]
     assert "Meeting agenda" in res["text"]
@@ -232,16 +240,24 @@ def test_i_connected_everything_companion_query(monkeypatch):
     assert "Mail Account Connected & Verified" in ans["text"]
 
 
-def test_promotional_and_safety_queries(monkeypatch):
+def test_promotional_and_safety_queries(monkeypatch, tmp_path):
     from app.email_intelligence.companion_queries import is_email_companion_query, answer_email_companion_query
     from app.connectors.oauth import oauth_manager
+    from app import db
+    # Stream D: promo/safety capability answers are stateless (hoisted
+    # branches), but the "let's start" command authorizes a mission, so
+    # this test creates one in an isolated tmp DB. The mocked connection
+    # alone is not a mission.
+    db_path = str(tmp_path / "companion.sqlite3")
+    db.init_db(db_path)
+    db.create_email_mission("user@test.org", db_path=db_path)
 
     monkeypatch.setattr(oauth_manager, "verify_connection", lambda p: {"connected": True, "account": "user@test.org"})
 
     # 1. "can you automatically delete promotional emails"
     q_promo = "can you automatically delete promotional emails"
     assert is_email_companion_query(q_promo) is True
-    ans_promo = answer_email_companion_query(q_promo)
+    ans_promo = answer_email_companion_query(q_promo, db_path=db_path)
     assert ans_promo["answered"] is True
     assert "Autonomous Promotional Email Cleanup Engine" in ans_promo["text"]
     assert "Reversible Trash Only" in ans_promo["text"]
@@ -249,7 +265,7 @@ def test_promotional_and_safety_queries(monkeypatch):
     # 2. "ensure they are not important"
     q_safe = "ensure they are not important"
     assert is_email_companion_query(q_safe) is True
-    ans_safe = answer_email_companion_query(q_safe)
+    ans_safe = answer_email_companion_query(q_safe, db_path=db_path)
     assert ans_safe["answered"] is True
     assert "Fail-Closed Safeguard" in ans_safe["text"]
     assert "Banking" in ans_safe["text"]
@@ -258,12 +274,66 @@ def test_promotional_and_safety_queries(monkeypatch):
     # 3. "it is connected, lets start"
     q_start = "it is connected, lets start"
     assert is_email_companion_query(q_start) is True
-    ans_start = answer_email_companion_query(q_start)
+    ans_start = answer_email_companion_query(q_start, db_path=db_path)
     assert ans_start["answered"] is True
     assert "Autonomous Email Cleanup Started" in ans_start["text"]
 
 
 
+
+
+def test_urgent_unread_inbox_phrasings_are_email_queries(tmp_path, monkeypatch):
+    # D3: the demo phrasing "What are my most urgent unread emails?"
+    # fell through is_email_companion_query (no pattern matched) and
+    # reached the LLM sink, which answered from the mock provider
+    # without ever touching Gmail. These phrasings must route to the
+    # deterministic companion answer instead.
+    from app.email_intelligence.companion_queries import is_email_companion_query, answer_email_companion_query
+    from app.connectors.oauth import oauth_manager
+    from app import db
+
+    for q in (
+        "What are my most urgent unread emails?",
+        "show me my unread emails",
+        "what's in my inbox?",
+        "summarize my emails",
+        "any recent emails I should know about",
+        "show me my urgent emails",
+    ):
+        assert is_email_companion_query(q) is True, q
+    # Negative controls: "urgent" / "summarize" without a mail object
+    # must not hijack unrelated tasks.
+    assert is_email_companion_query("what is the urgent news today") is False
+    assert is_email_companion_query("summarize my day") is False
+    assert is_email_companion_query("show me my recent files") is False
+
+    # No mission + no connected account: the answer must say so
+    # honestly, not invent mail.
+    monkeypatch.setattr(
+        oauth_manager, "verify_connection",
+        lambda p: {"connected": False, "account": None, "error": "Google is not connected"},
+    )
+    db_path = str(tmp_path / "urgent.sqlite3")
+    ans = answer_email_companion_query("What are my most urgent unread emails?", db_path=db_path)
+    assert ans["answered"] is True
+    assert "No email monitoring missions" in ans["text"]
+
+    # With a mission and one neglected important mail (deadline in the
+    # body-shaped record), the same phrasing lists it.
+    mission = db.create_email_mission("user@test.org", db_path=db_path)
+    db.save_email_classification({
+        "mission_id": mission["id"], "message_id": "msg_urgent_1",
+        "sender": "recruiter@example.com", "subject": "Interview invite — reply by Friday",
+        "snippet": "Please confirm your slot.", "category": "important",
+        "subcategory": "recruitment", "importance_score": 0.95,
+        "unnecessary_confidence": 0.0, "reasoning": "Interview invite with a deadline.",
+        "deadline": "2026-12-05", "required_action": "Reply to confirm the slot.",
+        "is_unread": 1, "is_replied": 0, "action_taken": "none",
+    }, db_path=db_path)
+    ans2 = answer_email_companion_query("What are my most urgent unread emails?", db_path=db_path)
+    assert ans2["answered"] is True
+    assert "Interview invite" in ans2["text"]
+    assert "2026-12-05" in ans2["text"]
 
 
 def test_daily_9am_price_digest_directive():
