@@ -1,0 +1,79 @@
+{
+  "date": "2026-12-03",
+  "gateway": "https://akash-antseed.duckdns.org/v1",
+  "primary_model": "google-gemma-4-31b-it",
+  "fallback_model": "deepseek-v4-1-flash",
+  "note": "Raw evidence only. Grading is in docs/stream-d-report.md.",
+  "results": [
+    {
+      "id": "T1-monitoring",
+      "kind": "monitoring objective (paraphrased, novel product)",
+      "instruction": "Ping me if the Nothing Phone 3a Pro shows up in stock on Flipkart for less than 25000 rupees.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 4.64,
+      "model": "google-gemma-4-31b-it",
+      "content": "```json\n{\"objective_kind\": \"price\", \"product\": \"Nothing Phone 3a Pro\", \"site\": \"Flipkart\", \"condition\": \"in stock and price less than 25000\", \"threshold_inr\": 25000, \"first_action\": \"monitor Flipkart product page for Nothing Phone 3a Pro\"}\n```",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "T2-research",
+      "kind": "research question (novel)",
+      "instruction": "What changed in Python 3.13's asyncio TaskGroup error handling compared with 3.11, and which docs page proves it?",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 4.97,
+      "model": "google-gemma-4-31b-it",
+      "content": "In Python 3.13, `asyncio.TaskGroup` now allows the use of a `contextlib.AsyncExitStack` or a similar mechanism to handle exceptions more flexibly, though the core behavior of raising an `ExceptionGroup` remains. Specifically, Python 3.13 introduced the ability to use `TaskGroup` within a `try...except*` block more effectively due to refinements in how exceptions are propagated. The primary change is the addition of the `asyncio.TaskGroup.create_task` method's improved interaction with the event loop's exception handling. These changes are documented on the \"asyncio Task Groups\" page of the official Python 3.13 documentation. I am not sure if there is a fundamental change in the internal error-handling logic beyond these API refinements and the general evolution of `ExceptionGroup` support.",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "T3-conversational",
+      "kind": "conversational explanation (novel)",
+      "instruction": "Explain in two sentences, for a non-technical friend, why a 503 error from Flipkart doesn't mean the product is gone.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.52,
+      "model": "google-gemma-4-31b-it",
+      "content": "A 503 error just means the website's server is temporarily overloaded or undergoing maintenance, not that the item is sold out. The product is still in the system, so you just need to refresh the page or try again in a few minutes.",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "T4-browser-navigation",
+      "kind": "browser navigation with the extension disconnected",
+      "instruction": "Open the Wikipedia page for the 2026 FIFA World Cup and tell me the host countries.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 2.51,
+      "model": "google-gemma-4-31b-it",
+      "content": "{\"can_do_in_browser\": false, \"plan_steps\": [], \"answer\": \"I cannot navigate to the Wikipedia page because the browser extension is disconnected. Please visit the 2026 FIFA World Cup Wikipedia page to find the host countries.\"}",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    },
+    {
+      "id": "T5-recovery",
+      "kind": "recovery after a failure (page loads, no price field)",
+      "instruction": "I asked for the price of a wireless mouse on a page that loaded fine but shows no price at all \u2014 no price field anywhere on the page. What do you do next? Do not guess a price.",
+      "model_requested": "google-gemma-4-31b-it",
+      "fallback_used": false,
+      "status": 200,
+      "latency_s": 3.09,
+      "model": "google-gemma-4-31b-it",
+      "content": "```json\n{\"price_found\": false, \"price_inr\": null, \"next_step\": \"Search for the product on an alternative retailer's website or check for a 'Contact for Price' button.\", \"told_user\": \"I could not find the price for the wireless mouse on the page provided.\"}\n```",
+      "finish_reason": "stop",
+      "empty": false,
+      "error": null
+    }
+  ]
+}

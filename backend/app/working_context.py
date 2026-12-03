@@ -161,19 +161,30 @@ def load_working_context(chat_id: str, db_path: Optional[str] = None) -> Working
 
 
 def save_working_context(ctx: WorkingContext, db_path: Optional[str] = None) -> None:
-    """Persist the working context blob for its chat."""
+    """Persist the working context blob for its chat.
+
+    Stream C: the blob is scrubbed with ``scrub_persistent`` BEFORE
+    it is written — a card/OTP/phone/email that reached an entity
+    label, a result title, or a watch detail must never persist
+    plaintext in ``working_context.data``. (``task_records`` needs
+    the same treatment at ``db.save_task_record`` — that file is
+    owned by another stream; the exact patch is supplied separately
+    at /tmp/streamC.patch and is NOT applied here.)
+    """
     if not ctx.chat_id:
         return
     from . import db
+    from .privacy import scrub_persistent
 
     db.init_db(db_path)
+    clean = scrub_persistent(ctx.to_dict())
     with db.get_connection(db_path) as conn:
         conn.execute(
             "INSERT INTO working_context (chat_id, data, updated_at)"
             " VALUES (?, ?, ?)"
             " ON CONFLICT(chat_id) DO UPDATE SET data=excluded.data,"
             " updated_at=excluded.updated_at",
-            (ctx.chat_id, json.dumps(ctx.to_dict()), time.time()),
+            (ctx.chat_id, json.dumps(clean), time.time()),
         )
         conn.commit()
 

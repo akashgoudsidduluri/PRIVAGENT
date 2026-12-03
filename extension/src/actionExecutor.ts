@@ -19,14 +19,40 @@ import { sanitizeObservation } from "./observer";
 // flag); the backend loop is the authoritative gate — this flag is the
 // extension's defence in depth, so a stray observe during takeover
 // returns an empty observation instead of page data.
+//
+// Stream D: takeover is scoped PER BROWSER SESSION when the backend
+// names one (TAKEOVER_START carries sessionId). A second task in
+// another session keeps working while the operator finishes the first
+// task's login. The bare global flag is kept ONLY for messages that
+// carry no session id (old backend / tests): a global takeover still
+// blocks everything, as before.
 let takeoverActive = false;
+const takeoverSessions = new Set<string>();
 
-export function setTakeoverActive(active: boolean): void {
+export function setTakeoverActive(active: boolean, sessionId?: string): void {
+  if (typeof sessionId === "string" && sessionId) {
+    if (active) takeoverSessions.add(sessionId);
+    else takeoverSessions.delete(sessionId);
+    return;
+  }
   takeoverActive = active;
 }
 
-export function isTakeoverActive(): boolean {
-  return takeoverActive;
+export function isTakeoverActive(sessionId?: string): boolean {
+  if (takeoverActive) return true;
+  if (typeof sessionId === "string" && sessionId) return takeoverSessions.has(sessionId);
+  return takeoverSessions.size > 0;
+}
+
+/** True when the session owning *tabId* is in takeover (or a global takeover is on). */
+function takeoverBlocksTab(tabId: number): boolean {
+  if (takeoverActive) return true;
+  for (const [sessionId, sess] of extensionSessions.entries()) {
+    if (sess.primaryTabId === tabId || sess.childTabIds.has(tabId)) {
+      return takeoverSessions.has(sessionId);
+    }
+  }
+  return takeoverSessions.size > 0;
 }
 
 /** Injected content-script API shape (see lib/content.ts). */
@@ -870,8 +896,9 @@ export async function executeAction(action: BrowserAction, taskId: string, allow
   // Task 4: while the operator has the browser (takeover), no agent
   // action may execute — not even a read. Recoverable: the action was
   // not executed, and the loop retries or fails honestly once the
-  // takeover resolves.
-  if (takeoverActive) {
+  // takeover resolves. Stream D: scoped to the action's session, so
+  // another task's session keeps working.
+  if (isTakeoverActive(action.sessionId)) {
     return err("TAKEOVER_ACTIVE", "takeover in progress — the operator is completing a login / payment step in the browser", true);
   }
   // Task 3: defence-in-depth allow-list. The backend loop is the
@@ -952,7 +979,7 @@ export async function executeAction(action: BrowserAction, taskId: string, allow
 
     switch (action.type) {
       case "navigate": return await doNavigate(action, tabId, signal);
-      case "click": return await doClick(action, taskId, tabId, signal);
+      case "click": return await doClick(action, taskId, tabId, signal, allowedDomains);
       case "type": return await doType(action, taskId, tabId, signal);
       case "select_option": return await doSpecialInput(action, tabId, "selectOption", signal);
       case "set_date": return await doSpecialInput(action, tabId, "setDate", signal);
@@ -1761,7 +1788,7 @@ export async function dismissObstructiveModalIfPresent(tabId: number, protectTar
   }
 }
 
-async function doClick(action: Extract<BrowserAction, { type: "click" }>, taskId: string, tabId: number, signal?: AbortSignal): Promise<ActionResult> {
+async function doClick(action: Extract<BrowserAction, { type: "click" }>, taskId: string, tabId: number, signal?: AbortSignal, allowedDomains?: string[]): Promise<ActionResult> {
   await ensureTabActive(tabId, signal);
   const before = await currentUrl(tabId);
   const tabsBefore = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
@@ -1843,6 +1870,33 @@ async function doClick(action: Extract<BrowserAction, { type: "click" }>, taskId
 
   const targetId = target.targetId;
   const targetName = target.name || action.target.name || "";
+  // Stream B: allow-list on click-through. The Task 3 gate only
+  // checked navigate/new_tab, so a click on a search result could
+  // leave for a host the allow-list forbids — live 2026-12-03: a
+  // search result was clicked twice and neither click was denied
+  // before execution. A link whose resolved destination host is
+  // outside the list is denied here, with the same gate and error
+  // shape as a blocked navigation.
+  // Non-link targets (buttons, menus, toggles) have no href and
+  // are unaffected. The backend loop is the authoritative gate
+  // (it asks the operator for a one-off override); this is
+  // defence-in-depth for a click the backend could not resolve.
+  if (target.href && /^https?:\/\//.test(target.href) && allowedDomains?.length) {
+    // A search-result link is often a redirect (/url?q=<dest>):
+    // judge the host the browser will actually land on, not the
+    // redirector's host — otherwise a google.com redirect to a
+    // blocked host sails past this gate and the _blank fallback
+    // below opens it in a new tab.
+    let destForGate = target.href;
+    try {
+      const u = new URL(target.href, before);
+      const q = u.searchParams.get("q") || u.searchParams.get("url");
+      if (q && /^https?:\/\//.test(q)) destForGate = q;
+    } catch {}
+    if (!isAllowedNavigationUrl(destForGate, allowedDomains)) {
+      return err("NAVIGATION_FAILED", `blocked by domain allow-list: ${destForGate}`, false);
+    }
+  }
   const dispatchedAt = Date.now();
 
   // 1. Activation point: a chat row's true centre when the planner matched an
@@ -1902,9 +1956,47 @@ async function doClick(action: Extract<BrowserAction, { type: "click" }>, taskId
     }
   }
 
-  const expectsNav = /navigat|load\s*page|open\s*(tab|page)/i.test(action.verify || "");
+  // Stream B: post-click URL check. A link click expects a
+  // navigation whenever its destination is a different page —
+  // not only when the planner's verify text says so. The old
+  // check only fired on `action.verify` matching navigat/load
+  // page/open, so a result-link click whose verify text did not
+  // say "navigate" returned ok:true with "click accepted; no
+  // navigation detected" while the URL never left google.com
+  // (live 2026-12-03: the same result clicked twice).
+  // A cross-host link (destination host != current host, after
+  // unwrapping a search-redirect /url?q=<dest>) that produces no
+  // navigation is a failed step, not a success: fail honestly
+  // with the actual URL so the loop never re-executes the
+  // identical click. Same-host links keep the old behaviour —
+  // they are often SPA/modal actions that legitimately do not
+  // navigate — unless verify text says a navigation was expected.
+  const destHref = (() => {
+    try {
+      const u = new URL(target.href || "", before);
+      const q = u.searchParams.get("q") || u.searchParams.get("url");
+      if (q && /^https?:\/\//.test(q)) return q;
+      return target.href || "";
+    } catch {
+      return target.href || "";
+    }
+  })();
+  let destHost = "";
+  try {
+    destHost = /^https?:\/\//.test(destHref) ? new URL(destHref).hostname : "";
+  } catch {
+    destHost = "";
+  }
+  let beforeHost = "";
+  try {
+    beforeHost = new URL(before).hostname;
+  } catch {
+    beforeHost = "";
+  }
+  const crossHostLink = Boolean(destHost && beforeHost && destHost !== beforeHost);
+  const expectsNav = /navigat|load\s*page|open\s*(tab|page)/i.test(action.verify || "") || crossHostLink;
   if (expectsNav && !navDetected) {
-    return err("NAVIGATION_FAILED", `click accepted on ${targetName || targetId}, but expected navigation did not occur (URL remained ${before})`, true);
+    return err("NAVIGATION_FAILED", `click accepted on ${targetName || targetId}, but expected navigation did not occur (URL remained ${before}${destHost ? `; expected ${destHost}` : ""})`, true);
   }
   let evidence = `clicked ${targetName || targetId}`;
   if (isNewTab) {
@@ -2397,7 +2489,8 @@ async function waitForStable(tabId: number, timeoutMs: number, expectedUrl?: str
 async function captureScreenshot(tabId: number): Promise<string | undefined> {
   // Task 4: never screenshot while the operator is completing a login /
   // OTP / payment step — the screen may show a password, card, or code.
-  if (takeoverActive) return undefined;
+  // Stream D: scoped to the session owning the tab (takeoverBlocksTab).
+  if (takeoverBlocksTab(tabId)) return undefined;
   if (typeof chrome === "undefined" || !chrome.tabs?.captureVisibleTab) return undefined;
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -2443,8 +2536,10 @@ export async function observe(tabId: number, sessionId?: string): Promise<Browse
 
   // Task 4: during takeover, observe nothing — not even the tab's own
   // DOM list or page text. Only the URL/title metadata is returned so
-  // the caller still knows which tab it holds.
-  if (takeoverActive) {
+  // the caller still knows which tab it holds. Stream D: scoped to
+  // the observation's session (explicit param, else the session that
+  // owns the tab).
+  if (sessionId ? isTakeoverActive(sessionId) : takeoverBlocksTab(tabId)) {
     return emptyObservation(tabId, url, title);
   }
 

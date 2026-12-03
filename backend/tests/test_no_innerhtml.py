@@ -77,6 +77,12 @@ SAFE_IDENTIFIERS: dict[str, set[str]] = {
         # value is a boolean-derived constant ('Configured' /
         # 'Not connected') — no user or API data reaches it.
         "connectorsCard",
+        # Stream A scheduled-tasks card (Overview): every dynamic
+        # value in `jobRows` passes through safe() (frequency, next
+        # run, chat title, objective/instruction, last summary, job
+        # id) or tag() (status, escapes internally); `activeJobs` is
+        # jobs.filter(...).length — a number, not text.
+        "jobRows", "activeJobs",
     },
     "src/taskconsole.ts": set(),
     "extension/src/companion/companionDrawer.ts": set(),

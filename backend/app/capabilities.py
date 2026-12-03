@@ -135,6 +135,45 @@ YOUR CAPABILITIES — WHAT IS TRUE RIGHT NOW:
 
 
 # ---------------------------------------------------------------------------
+# Stream D (§8 / Phase 2 H1): the live extension line.
+#
+# The static prompt above tells the model to "check the live capability
+# overview before claiming it" — but no code path ever put that overview
+# (or even a single boolean) into a planner prompt, so the model planned
+# browser steps blind and a disconnected extension was discovered only
+# at the gate, after planning cost and user waiting. These helpers are
+# the one line that closes that gap: the caller reads
+# ``hub.extension_sockets`` at the start of the turn and injects the
+# result. The value is a live boolean, never a setting and never cached.
+# ---------------------------------------------------------------------------
+
+def live_capability_line(extension_connected: bool | None) -> str:
+    """One line stating the live browser-extension state for a prompt."""
+    if extension_connected is True:
+        return "Live capability (checked this turn): browser extension connected: true — browser steps (navigate, click, type) may be planned."
+    if extension_connected is False:
+        return (
+            "Live capability (checked this turn): browser extension connected: false — "
+            "do NOT plan navigate, click, or type steps in the user's browser. "
+            "Say the extension is disconnected and tell the user to connect it and retry; "
+            "the task itself did not fail, and nothing was attempted in the browser."
+        )
+    return (
+        "Live capability (checked this turn): browser extension connection state is unknown — "
+        "do NOT claim browser steps will work; say the connection could not be checked."
+    )
+
+
+def live_capability_block(extension_connected: bool | None) -> str:
+    """The live-capability line as a trusted prompt block (planner path)."""
+    return (
+        "<live-capability trusted=\"true\">\n"
+        f"{live_capability_line(extension_connected)}\n"
+        "</live-capability>\n"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Live capability state (Stream 4).
 #
 # The capability answer a user gets in chat must be derived from live
@@ -239,14 +278,32 @@ def gather_live_capability_state(
         except Exception:
             state.browser_connected = None
 
-    # -- Connected applications: OAuth credentials actually stored --
+    # -- Connected applications: live-verified, not presence-only (H4).
+    # ``configured()`` only says credentials/tokens exist — a dead
+    # refresh token still counted as "connected" in the capability
+    # overview. ``verify_connection()`` (15s cache in oauth.py) does
+    # the live profile probe + refresh, so connected=True here means
+    # the account answered recently. Connector keys are not OAuth
+    # provider names (gmail/google_calendar/google_drive all live on
+    # the "google" provider), hence the map below — passing "gmail"
+    # straight to configured()/verify_connection() used to return
+    # False for every connector, since "gmail" is not a provider.
+    _CONNECTOR_PROVIDER = {
+        "gmail": "google",
+        "outlook": "microsoft",
+        "google_calendar": "google",
+        "google_drive": "google",
+        "slack": "slack",
+        "github": "github",
+    }
     connectors: dict[str, bool | None] = {}
     try:
         from .connectors.oauth import oauth_manager
 
         for _key, _label in _CONNECTOR_DISPLAY:
             try:
-                connectors[_key] = bool(oauth_manager.configured(_key))
+                _provider = _CONNECTOR_PROVIDER.get(_key, _key)
+                connectors[_key] = bool(oauth_manager.verify_connection(_provider)["connected"])
             except Exception:
                 connectors[_key] = None
     except Exception:
@@ -319,9 +376,9 @@ def format_live_capability_overview(state: LiveCapabilityState) -> str:
     _unknown = [(_k, _labels[_k]) for _k in _labels if (state.connectors or {}).get(_k) is None]
     if _connected:
         lines.append(
-            "- **Connected apps (credentials stored):** "
+            "- **Connected apps (live-verified just now):** "
             + ", ".join(_label for _key, _label in _connected)
-            + ". These work through their native connectors; connection health is verified on each call."
+            + ". These work through their native connectors; a stored token that no longer answers is not listed here."
         )
     if _not_connected:
         lines.append(
@@ -406,8 +463,8 @@ def format_capability_overview(state: LiveCapabilityState | None = None) -> str:
     tool registry, provider status, browser connection, connected
     applications, MCP servers, and runtime permissions.
 
-    Never claims an app is connected unless its credentials are
-    actually stored, never promises unrestricted retailer access, and
+    Never claims an app is connected unless its live check succeeded
+    (see gather_live_capability_state), never promises unrestricted retailer access, and
     never claims perfect privacy/security. An optional pre-gathered
     ``state`` (tests / API) is accepted; otherwise state is gathered
     from the running process now."""

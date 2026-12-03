@@ -198,4 +198,38 @@ test("agentApp persists and restores active chat across reloads", () => {
   }
 });
 
+// Stream G (Stream D integration): selectChat exposes the true active
+// chat for the demo panels and badges memory-recall turns in the timeline.
+test("selectChat exposes active chat id for demo panels", () => {
+  if (!agentAppTs.includes("__privagentActiveChatId")) {
+    throw new Error("selectChat does not set window.__privagentActiveChatId");
+  }
+});
+
+test("selectChat badges memory-recall turns in the timeline", () => {
+  if (!agentAppTs.includes('"Fact recalled from memory."')) {
+    throw new Error("selectChat does not recognise the memory-recall verdict");
+  }
+  if (!agentAppTs.includes("demo-memory__badge")) {
+    throw new Error("selectChat does not render the memory-hit badge");
+  }
+});
+
+// Stream D: one task id per chat, so a task running in another chat is
+// remembered from its PROGRESS frames instead of dropped.
+test("agentApp tracks one task id per chat", () => {
+  if (!agentAppTs.includes("tasksByChat")) {
+    throw new Error("agentApp has no per-chat task map");
+  }
+  if (!agentAppTs.includes("tasksByChat.set(env.payload.chatId, env.taskId)")) {
+    throw new Error("PROGRESS frames do not record the task's chat");
+  }
+});
+
+test("selectChat falls back to the remembered per-chat task", () => {
+  if (!agentAppTs.includes("tasksByChat.get(chatId)")) {
+    throw new Error("selectChat does not consult the per-chat task map");
+  }
+});
+
 console.log("frontend recovery & task dispatch tests\n" + tests.join("\n"));

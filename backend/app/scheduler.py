@@ -88,6 +88,16 @@ _SCHEDULER_COLUMNS: list[tuple[str, str]] = [
     ("last_artifacts", "TEXT"),         # JSON list of {artifact_id, filename, file_format, filepath, file_size_bytes}
     ("last_run_summary", "TEXT"),       # one-line human summary of the last run
     ("run_condition", "TEXT"),          # JSON condition; null/{} means "always run"
+    # Stream A: the chat that created the job (see db.py). Runs post
+    # back into this chat only; NULL = origin unknown.
+    ("conversation_id", "TEXT"),
+    # Stream C: the task type of the job's payload, decided ONCE at
+    # creation from the structured objective (see app.task_types).
+    # execute_job uses the stored value; pre-fix rows (NULL) derive
+    # it deterministically with the same function. Without this the
+    # run re-derived the type from raw text and a monitoring payload
+    # could execute as a research mission (the live PPTX bug).
+    ("task_type", "TEXT"),
 ]
 _SCHEMA_DONE: set[str | None] = set()
 
@@ -115,6 +125,23 @@ def _ensure_scheduler_schema(db_path: str | None = None) -> None:
         for name, decl in _SCHEDULER_COLUMNS:
             if name not in existing:
                 conn.execute(f"ALTER TABLE scheduled_jobs ADD COLUMN {name} {decl}")
+        # Stream A migration: backfill conversation_id where the job's
+        # target is a known watch URL — the watch's chat created the
+        # job. Anything unmatched stays NULL (unknown origin) and is
+        # never guessed; those runs notify without a chat post.
+        if "conversation_id" not in existing:
+            try:
+                conn.execute(
+                    "UPDATE scheduled_jobs SET conversation_id = ("
+                    " SELECT m.conversation_id FROM monitoring_missions m"
+                    " WHERE m.conversation_id IS NOT NULL AND m.conversation_id != ''"
+                    " AND (instr(scheduled_jobs.instruction, m.target_url) > 0"
+                    " OR instr(COALESCE(scheduled_jobs.objective, ''), m.target_url) > 0)"
+                    " LIMIT 1) WHERE conversation_id IS NULL"
+                )
+                conn.commit()
+            except Exception:
+                pass
     _SCHEMA_DONE.add(resolved)
 
 
@@ -267,10 +294,14 @@ def _row_to_job(row: Any) -> dict[str, Any]:
     except (json.JSONDecodeError, TypeError):
         d["allowed_domains"] = []
     d["long_horizon"] = bool(d.get("long_horizon"))
+    # Stream A: pre-migration rows have no conversation_id column.
+    d["conversation_id"] = d.get("conversation_id") or None
     # Stream B: objective / condition / artifacts are stored as
     # text; surface them parsed, defaulting to the executable
     # instruction / no condition / no artifacts on old rows.
     d["objective"] = d.get("objective") or d.get("instruction")
+    # Stream C: pre-migration rows have no task_type column value.
+    d["task_type"] = d.get("task_type") or None
     try:
         d["run_condition"] = json.loads(d.get("run_condition") or "null")
     except (json.JSONDecodeError, TypeError):
@@ -282,6 +313,34 @@ def _row_to_job(row: Any) -> dict[str, Any]:
     return d
 
 
+def _classify_job_task_type(instruction: str, objective_text: str | None) -> str | None:
+    """Decide a job payload's task type once, at creation time.
+
+    The schedule clause is stripped first (the payload is "check the
+    price of X", not "check the price of X every 30 minutes" — the
+    cadence is the job's schedule, not part of what it does), then
+    the structured objective is built and routed through the single
+    routing table (``app.task_types.classify_task_type``) in the
+    ``"scheduled"`` execution context, where a monitor objective is
+    an OBSERVATION, not a watch creation. Returns the TaskType value
+    (e.g. ``"observation"``) or None when no usable classification
+    exists — the run then falls back to the legacy ``run_task`` path,
+    exactly as before.
+    """
+    try:
+        from .objective import _strip_schedule_clause, build_objective
+        from .task_types import classify_task_type
+
+        payload = _strip_schedule_clause(objective_text or instruction or "")
+        obj = build_objective(payload or instruction or "")
+        decision = classify_task_type(
+            obj, text=payload or instruction or "",
+            execution_context="scheduled")
+        return decision.task_type.value
+    except Exception:
+        return None
+
+
 def create_job(
     instruction: str,
     schedule: str,
@@ -289,7 +348,12 @@ def create_job(
     allowed_domains: Optional[list[str]] = None,
     long_horizon: bool = False,
     objective: Optional[str] = None,
+    task_type: Optional[str] = None,
     run_condition: Optional[dict[str, Any]] = None,
+    # Stream A: the chat the job was created from. Threaded from
+    # POST /api/chat/{id}/message via the agent loop (record.chat_id);
+    # the run's completion is posted back into this chat only.
+    conversation_id: Optional[str] = None,
     db_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a scheduled job.
@@ -319,6 +383,12 @@ def create_job(
     objective_text, executable = concretise_schedule_instruction(instruction)
     if objective is not None and str(objective).strip():
         objective_text = str(objective).strip()
+    # Stream C: persist the payload's task type, decided now (see
+    # _classify_job_task_type). An explicit caller-supplied value
+    # wins; otherwise derive it. A None here means "unclassifiable"
+    # and the run uses the legacy run_task path.
+    if task_type is None:
+        task_type = _classify_job_task_type(instruction, objective_text)
     now = time.time()
     job_id = uuid.uuid4().hex
     db.init_db(db_path)
@@ -329,14 +399,16 @@ def create_job(
     with db.get_connection(db_path) as conn:
         conn.execute(
             "INSERT INTO scheduled_jobs(id, instruction, objective, schedule, schedule_kind, cron, interval_seconds,"
-            " status, next_run_at, created_at, updated_at, allowed_domains, long_horizon, run_condition)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " status, next_run_at, created_at, updated_at, allowed_domains, long_horizon, run_condition, conversation_id, task_type)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id, executable, objective_text, schedule.strip(), parsed["schedule_kind"], parsed["cron"],
                 parsed["interval_seconds"], "active", _next_run(parsed, now, initial=True), now, now,
                 json.dumps(list(allowed_domains) if allowed_domains is not None else list(config.ALLOWED_DOMAINS)),
                 1 if long_horizon else 0,
                 json.dumps(run_condition) if run_condition is not None else None,
+                (conversation_id or None),
+                task_type,
             ),
         )
         conn.commit()
@@ -408,6 +480,11 @@ def update_job(job_id: str, *, instruction: str | None = None, schedule: str | N
         raise ValueError("run_condition must be an object")
     sets: list[str] = ["instruction = ?", "objective = ?", "updated_at = ?"]
     params: list[Any] = [new_instruction, new_objective, time.time()]
+    if instruction is not None:
+        # Stream C: a new payload is a new task type — re-derive it
+        # instead of keeping the old row's type.
+        sets.append("task_type = ?")
+        params.append(_classify_job_task_type(new_instruction, new_objective))
     if schedule is not None:
         parsed = parse_schedule(schedule)
         sets += ["schedule = ?", "schedule_kind = ?", "cron = ?", "interval_seconds = ?",
@@ -541,11 +618,13 @@ async def _watch_stalled_run(job_id: str, task_id: str, timeout_s: float,
                 record.message = reason
                 _mark_finalized(task_id)
                 record_job_outcome(job_id, "blocked", reason, db_path=db_path)
+                _job = get_job(job_id, db_path=db_path) or {}
                 note_id = post_outbox_notification(
                     "scheduled_blocked", job_id,
                     "Scheduled job blocked",
-                    reason,
+                    build_short_notification(_job, "blocked", record, []),
                     diff_data={"task_id": task_id, "state": state},
+                    conversation_id=_job.get("conversation_id"),
                     db_path=db_path,
                 )
                 try:
@@ -600,29 +679,256 @@ def _collect_run_artifacts(task_id: str, *, db_path: Optional[str] = None) -> li
 
 
 def _run_summary_for(outcome: str, record: Any, artifacts: list[dict[str, Any]]) -> str:
+    # Stream A: the agent's own message IS the answer. An artifact
+    # filename must never substitute for it (live bug: the Flipkart
+    # Onida AC runs reported only "check_for_this_...pptx"). The
+    # message comes first; artifacts are appended as a download
+    # reference, never a replacement.
     if outcome == "completed":
+        msg = (record.message or "").strip().replace("\n", " ")[:200] if record is not None else ""
+        msg = _clean_urls_in_text(msg)
         if artifacts:
             names = ", ".join(a["filename"] for a in artifacts[:3])
             extra = f" (+{len(artifacts) - 3} more)" if len(artifacts) > 3 else ""
+            if msg:
+                return f"Completed. {msg} [Artifacts: {names}{extra}]"
             return f"Completed; produced {len(artifacts)} artifact(s): {names}{extra}."
-        msg = (record.message or "").strip().replace("\n", " ")[:200]
         return f"Completed. {msg}" if msg else "Completed."
     if outcome == "cancelled":
         return "Run cancelled."
     if outcome == "blocked":
         return "Run blocked waiting for the operator."
     err = (record.message or "").strip().replace("\n", " ")[:200] if record is not None else ""
-    return f"Failed. {err}" if err else "Failed."
+    return f"Failed. {_clean_urls_in_text(err)}" if err else "Failed."
+
+
+# ---------------------------------------------------------------------------
+# Stream A: short human notification format + no-change suppression.
+#
+# A scheduled run's notification is a one-line human message, not a
+# dump of the job definition: product name from the objective (never
+# the URL, never an artifact filename), hostname only, current vs
+# previous price + % change, one clean link with tracking params
+# stripped. A run that finds no alert-worthy change notifies NOBODY:
+# it is recorded on the job row + as a quiet outbox row (visible in
+# the Activity feed) and nothing is posted to chat.
+# ---------------------------------------------------------------------------
+
+_PRICE_RE = re.compile(r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)")
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+_TRACKING_PARAMS = {
+    "pid", "lid", "otracker", "iid", "ssid", "affid", "affextparam1",
+    "affextparam2", "fbclid", "gclid", "gclsrc", "msclkid", "mcid",
+    "yclid", "dclid", "vero_id", "vero_conv", "_ga", "ref", "tag",
+    "ascsubtag", "smid", "cmpid", "cid",
+}
+_NO_CHANGE_RE = re.compile(
+    r"\b(no change|unchanged|no price change|price (has |is )?not changed"
+    r"|nothing changed|no (alert|update)|still the same)\b", re.IGNORECASE)
+_CHANGE_WORDS = ("dropped", "increased", "went up", "went down",
+                 "changed to", "price drop", "price rise", "alert")
+
+
+def _extract_prices(text: str) -> list[int]:
+    """₹ amounts in a message, as integer rupees (first = current)."""
+    prices: list[int] = []
+    for m in _PRICE_RE.finditer(text or ""):
+        try:
+            prices.append(int(round(float(m.group(1).replace(",", "")))))
+        except ValueError:
+            continue
+    return prices
+
+
+def _clean_tracking_url(url: str) -> str:
+    """Strip tracking params (?pid, ?lid, ?otracker, ?iid, ?ssid,
+    utm_*, fbclid, gclid, ...) — the link stays usable, the tracker
+    goes. A URL with no query survives unchanged."""
+    from urllib.parse import parse_qsl, urlsplit, urlunsplit, urlencode
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(kept), parts.fragment))
+
+
+def _first_url(*texts: str) -> str | None:
+    for text in texts:
+        if not text:
+            continue
+        m = _URL_RE.search(text)
+        if m:
+            return m.group(0).rstrip(").,")
+    return None
+
+
+def _product_title(objective: str, instruction: str) -> str:
+    """Human product/task name from the operator's wording — never a
+    URL, never an artifact filename. Schedule clauses, the site
+    preposition ("on Flipkart", "from Amazon") and leading verbs are
+    stripped; the remainder is capped at 80 chars."""
+    text = (objective or instruction or "").strip()
+    text = _URL_RE.sub(" ", text)
+    text = re.sub(r"\b(every\s+\d+\s*(m|h|d|minutes?|hours?|days?)"
+                  r"|daily\s+at\s+\d{1,2}:\d{2}|\bdaily\b|\bevery day\b"
+                  r"|in\s+\d+\s*(minutes?|hours?|days?)"
+                  r"|once\s+in\s+\d+\s*(minutes?|hours?|days?))\b",
+                  " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(check|monitor|track|watch|look at|give me|send me|show me)\b"
+                  r"\s+(the\s+)?(price\s+of\s+|price\s+for\s+)?", "",
+                  text, flags=re.IGNORECASE)
+    # "Onida 1.5 Ton AC on Flipkart" -> "Onida 1.5 Ton AC": drop a
+    # site preposition + site name, but ONLY for a known store or a
+    # hostname-like token — a generic strip would mangle titles like
+    # "Flights from Delhi to Mumbai".
+    _STORES = ("flipkart", "amazon", "myntra", "ajio", "snapdeal",
+               "ebay", "walmart", "bestbuy", "target", "croma",
+               "reliancedigital", "tatacliq", "nykaa", "meesho")
+    for store in _STORES:
+        text = re.sub(r"\s+\b(on|from|at|via)\s+" + store + r"\b",
+                      " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+\b(on|from|at|via)\s+[\w-]+\.[\w.-]+", " ", text)
+    # A URL stripped from "... on <url>" leaves a dangling
+    # preposition ("Logitech MX Master 3S on") — drop it.
+    text = re.sub(r"\s+\b(on|from|at|via)\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" .—-")
+    return text[:80] or "Scheduled job"
+
+
+def _clean_urls_in_text(text: str) -> str:
+    """Replace every URL in free text with its tracking-stripped
+    form, so no notification/chat string ever carries ?pid/utm_*
+    params the agent pasted into its message."""
+    return _URL_RE.sub(lambda m: _clean_tracking_url(m.group(0).rstrip(").,")), text or "")
+
+
+def _previous_run_price(job_id: str, *, db_path: Optional[str] = None) -> int | None:
+    """Current price recorded by the job's most recent run, if any
+    (stored in the last outbox row's diff_data). None = no baseline
+    yet — the next run notifies so a baseline exists."""
+    try:
+        with db.get_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT diff_data FROM notification_outbox WHERE ref_id=? "
+                "AND kind LIKE 'scheduled%' ORDER BY created_at DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        price = json.loads(row["diff_data"] or "{}").get("price")
+        return int(price) if price is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_no_change_run(outcome: str, message: str, prev_price: int | None,
+                      cur_prices: list[int]) -> bool:
+    """True when a completed run found nothing alert-worthy: the
+    message says so explicitly, or the observed price equals the
+    previous run's price with no change language. Failed/blocked/
+    cancelled runs are always alert-worthy; a first run (no previous
+    price) always notifies so a baseline is established."""
+    if outcome != "completed":
+        return False
+    low = (message or "").lower()
+    if any(w in low for w in _CHANGE_WORDS):
+        return False
+    if _NO_CHANGE_RE.search(message or ""):
+        return True
+    if prev_price is not None and cur_prices and cur_prices[0] == prev_price:
+        return True
+    return False
+
+
+def build_short_notification(job: dict[str, Any], outcome: str, record: Any,
+                             artifacts: list[dict[str, Any]],
+                             prev_price: int | None = None) -> str:
+    """One-line human notification for a scheduled run.
+
+    Price-aware when the run observed a price, e.g.
+    "🔔 Onida 1.5 Ton AC — Flipkart: ₹32,990 (was ₹35,990, −8%).
+    Open Flipkart ↗ https://www.flipkart.com/...". The product name
+    comes from the objective, the host from the URL (hostname only),
+    the link is tracking-stripped, and the agent's message is kept —
+    an artifact filename never stands in for the answer (artifacts
+    are appended as download links).
+    """
+    from urllib.parse import urlsplit
+
+    objective = job.get("objective") or job.get("instruction") or ""
+    title = _product_title(str(objective), str(job.get("instruction") or ""))
+    msg = (record.message or "").strip().replace("\n", " ") if record is not None else ""
+    msg = _clean_urls_in_text(msg)
+    url = _first_url(str(job.get("instruction") or ""), str(objective), msg)
+    host = ""
+    if url:
+        try:
+            host = urlsplit(_clean_tracking_url(url)).hostname or ""
+        except ValueError:
+            host = ""
+    # Display name, not the raw hostname: "flipkart.com" -> "Flipkart"
+    # (the full URL still appears in the link itself).
+    host_label = ""
+    if host:
+        bare = host[4:] if host.startswith("www.") else host
+        host_label = bare.split(".")[0].title() if "." in bare else bare.title()
+    artifact_links = ""
+    if artifacts:
+        links = ", ".join(
+            f"{a['filename']} (/api/artifacts/{a['artifact_id']}/download)"
+            for a in artifacts[:3] if a.get("artifact_id"))
+        if links:
+            artifact_links = f" 📎 {links}"
+    prices = _extract_prices(msg)
+    if outcome == "completed" and prices and prev_price is not None and host_label:
+        cur = prices[0]
+        pct = (cur - prev_price) / prev_price * 100 if prev_price else 0.0
+        sign = "−" if pct < 0 else "+"
+        change = f" (was ₹{prev_price:,}, {sign}{abs(pct):.0f}%)" if cur != prev_price else " (unchanged)"
+        link = f" Open {host_label} ↗ {_clean_tracking_url(url)}" if url else ""
+        return f"🔔 {title} — {host_label}: ₹{cur:,}{change}.{link}{artifact_links}"
+    if outcome == "completed" and prices and host_label:
+        link = f" Open {host_label} ↗ {_clean_tracking_url(url)}" if url else ""
+        return f"🔔 {title} — {host_label}: ₹{prices[0]:,}.{link}{artifact_links}"
+    if outcome == "completed":
+        body = f"🔔 {title} — completed."
+        if msg:
+            body += f" {msg[:160]}"
+        return body + artifact_links
+    if outcome == "cancelled":
+        return f"🔔 {title} — scheduled run cancelled."
+    if outcome == "blocked":
+        return f"🔔 {title} — scheduled run blocked waiting for you.{artifact_links}"
+    err = (msg or "")[:160]
+    return f"🔔 {title} — scheduled run failed.{(' ' + err) if err else ''}"
 
 
 def _record_run_completion_sync(job_id: str, task_id: str, *,
                                 db_path: Optional[str] = None) -> dict[str, Any] | None:
     """Synchronously record one run's outcome + post its notification.
 
-    Returns ``{"outcome": ..., "note_id": ...}`` or None when this
-    task was already finalized (exactly-once notification). The WS
-    broadcast is the caller's job (async); the outbox row is the
-    durable part and is written here.
+    Returns ``{"outcome": ..., "note_id": ..., "notified": bool,
+    "chat_id": ...}`` or None when this task was already finalized
+    (exactly-once notification). The WS broadcast is the caller's job
+    (async); the outbox row is the durable part and is written here.
+
+    Stream A: the completion is delivered to the ORIGINATING chat
+    only — ``db.add_message(chat_id, ...)`` like
+    ``change_detector.broadcast_event`` does for missions — and the
+    outbox row + WS envelope carry the same chat_id, so no other chat
+    ever sees it. A completed run that found no alert-worthy change
+    (same price as last run, or an explicit "no change" message)
+    notifies NOBODY: the outcome is recorded on the job row and as a
+    quiet outbox row (``scheduled_no_change``, pre-acknowledged, so
+    it shows only in the Activity feed), with no chat post and no
+    broadcast (``notified`` False).
     """
     if task_id in _finalized_runs:
         return None
@@ -645,27 +951,61 @@ def _record_run_completion_sync(job_id: str, task_id: str, *,
     record_job_outcome(job_id, outcome, error, artifacts=artifacts,
                        summary=summary, db_path=db_path)
     job = get_job(job_id, db_path=db_path) or {}
-    objective = job.get("objective") or job.get("instruction") or job_id
+    chat_id = job.get("conversation_id") or None
+    msg = (record.message or "") if record is not None else ""
+    cur_prices = _extract_prices(msg)
+    prev_price = _previous_run_price(job_id, db_path=db_path)
+    # Stream C: carry the structured observation forward so the next
+    # run can evaluate a change condition against it (price + text).
+    # Old rows have no observation; _previous_run_observation handles
+    # that. The field is additive — nothing else reads diff_data
+    # positionally.
+    _prev_obs = getattr(record, "last_observation", None) if record is not None else None
+    _obs_diff = {"observation": _prev_obs} if isinstance(_prev_obs, dict) else {}
+    if _is_no_change_run(outcome, msg, prev_price, cur_prices):
+        note_id = post_outbox_notification(
+            "scheduled_no_change", job_id, "Scheduled check — no change",
+            summary,
+            diff_data={"task_id": task_id, "outcome": outcome,
+                       "price": cur_prices[0] if cur_prices else None,
+                       "artifacts": [a["filename"] for a in artifacts],
+                       **_obs_diff},
+            conversation_id=chat_id, quiet=True, db_path=db_path,
+        )
+        logger.info("scheduled job %s run %s: completed, no change — silent", job_id, task_id)
+        return {"outcome": outcome, "note_id": note_id, "notified": False, "chat_id": chat_id}
     if outcome == "completed":
         kind, title = "scheduled_completed", "Scheduled job completed"
-        text = f"Scheduled job completed: {objective}. {summary}"
     elif outcome == "cancelled":
         kind, title = "scheduled_cancelled", "Scheduled job cancelled"
-        text = f"Scheduled run cancelled: {objective}."
     elif outcome == "blocked":
         kind, title = "scheduled_blocked", "Scheduled job blocked"
-        text = f"Scheduled job blocked: {objective}. {error or ''}".strip()
     else:
         kind, title = "scheduled_failed", "Scheduled job failed"
-        text = f"Scheduled job failed: {objective}. {error or ''}".strip()
+    text = build_short_notification(job, outcome, record, artifacts, prev_price)
     note_id = post_outbox_notification(
         kind, job_id, title, text,
         diff_data={"task_id": task_id, "outcome": outcome,
-                   "artifacts": [a["filename"] for a in artifacts]},
+                   "price": cur_prices[0] if cur_prices else None,
+                   "artifacts": [a["filename"] for a in artifacts],
+                   **_obs_diff},
+        conversation_id=chat_id,
         db_path=db_path,
     )
+    # Durable channel: post into the originating chat, like
+    # broadcast_event does for missions. Best-effort — a missing chat
+    # must never break the outbox row above.
+    if chat_id:
+        try:
+            db.add_message(
+                chat_id, "agent", text,
+                evidence=f"scheduled job {job_id} run {task_id}",
+                task_id=task_id, db_path=db_path,
+            )
+        except Exception:
+            pass
     logger.info("scheduled job %s run %s: %s", job_id, task_id, outcome)
-    return {"outcome": outcome, "note_id": note_id}
+    return {"outcome": outcome, "note_id": note_id, "notified": True, "chat_id": chat_id}
 
 
 async def _finalize_scheduled_run(job: dict[str, Any], task_id: str, *,
@@ -679,6 +1019,10 @@ async def _finalize_scheduled_run(job: dict[str, Any], task_id: str, *,
     result = _record_run_completion_sync(job["id"], task_id, db_path=db_path)
     if result is None:
         return None
+    # Stream A: a no-change run has no live broadcast (notified False)
+    # — its quiet outbox row is the only record.
+    if not result.get("notified", True):
+        return result
     try:
         from .monitoring_scheduler import broadcast_outbox_notification
 
@@ -703,7 +1047,7 @@ def _attach_run_finalizer(job: dict[str, Any], task_id: str,
             result = _record_run_completion_sync(job["id"], task_id, db_path=db_path)
         except Exception:
             return
-        if result is None:
+        if result is None or not result.get("notified", True):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -723,7 +1067,14 @@ def claim_due_jobs(now: Optional[float] = None, limit: int = 5, *, db_path: Opti
     """Atomically claim due jobs and advance their next run. A claimed
     job is never claimed twice by this process; a job whose execution
     crashes keeps its advanced next_run_at (it runs again on schedule,
-    not in a tight loop)."""
+    not in a tight loop).
+
+    Stream 5 (M10, same rule as monitoring missions): a job whose
+    run task is still in flight in this process is not re-claimed —
+    its next_run_at was already advanced at claim time, but a short
+    interval could still make it due again while the previous run
+    runs, and the tick must not stack a second run behind the first.
+    """
     current = time.time() if now is None else now
     db.init_db(db_path)
     claims: list[dict[str, Any]] = []
@@ -736,6 +1087,8 @@ def claim_due_jobs(now: Optional[float] = None, limit: int = 5, *, db_path: Opti
         ).fetchall()
         for row in rows:
             job = _row_to_job(row)
+            if job["id"] in _IN_FLIGHT_JOBS:
+                continue
             parsed = {
                 "schedule_kind": job["schedule_kind"],
                 "cron": job.get("cron"),
@@ -759,6 +1112,278 @@ def claim_due_jobs(now: Optional[float] = None, limit: int = 5, *, db_path: Opti
         except Exception:
             pass
     return claims
+
+
+# Stream 5 (M10): job ids whose run task is currently executing in
+# this process. claim_due_jobs skips them; scheduler_loop marks them.
+# (Module-level, like _finalized_runs below.)
+_IN_FLIGHT_JOBS: set[str] = set()
+
+
+def _previous_run_observation(job_id: str, *, db_path: Optional[str] = None) -> dict[str, Any] | None:
+    """The previous run's observation for a job, if any (stored in
+    the last scheduled outbox row's diff_data). None = no baseline
+    yet — the next run notifies so a baseline exists."""
+    try:
+        with db.get_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT diff_data FROM notification_outbox WHERE ref_id=? "
+                "AND kind LIKE 'scheduled%' ORDER BY created_at DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        data = json.loads(row["diff_data"] or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or "observation" not in data:
+        # Old rows stored only a price.
+        price = data.get("price")
+        return {"price": price} if price is not None else None
+    return data.get("observation") or None
+
+
+async def _observe_job(job: dict[str, Any], *,
+                      db_path: Optional[str] = None):
+    """Direct isolated read for a scheduled *observation* job.
+
+    Stream C/D2: the read half of :func:`_run_observation_job_direct`
+    -- static HTTP first, headless-Chromium render second, never the
+    user's browser tab. Returns ``(obs, answer, ok)`` or None when
+    the direct path does not apply (not an observation job, no
+    usable URL, search URL) -- the caller then falls back to the
+    normal ``run_task`` path. Performs the read only: it creates no
+    task record and records no outcome, so both the scheduled tick
+    and run-now can share it.
+    """
+    task_type = job.get("task_type") or _classify_job_task_type(
+        job.get("instruction") or "", job.get("objective") or "")
+    if task_type != "observation":
+        return None
+    try:
+        from .objective import _strip_schedule_clause, build_objective
+
+        payload = _strip_schedule_clause(job.get("objective") or job.get("instruction") or "")
+        obj = build_objective(payload or job.get("instruction") or "")
+    except Exception:
+        return None
+    if obj is None:
+        return None
+    url = (obj.target_url or "").strip() or _first_url(
+        job.get("instruction") or "", job.get("objective") or "")
+    if not url:
+        return None
+    from .task_types import (
+        BROWSER_DISCONNECTED,
+        browser_requirement_text,
+        build_observation,
+    )
+
+    title = _product_title(job.get("objective") or "", job.get("instruction") or "")
+    previous = _previous_run_observation(job["id"], db_path=db_path)
+    condition = getattr(obj, "condition", None)
+    is_price = obj.primary_intent == "price_check"
+    if is_price:
+        from .continuous_monitoring_companion import _format_price_answer, _is_search_url
+
+        if _is_search_url(url):
+            return None
+        from .monitor_check import read_price_once
+
+        res = await asyncio.to_thread(read_price_once, url)
+        obs = build_observation(res, url=url, title=title,
+                                condition=condition, previous=previous)
+        answer = _format_price_answer(res, title or None)
+        if not res.get("ok"):
+            # Honest unavailability: name the browser requirement
+            # when no browser was available at all, so the failure
+            # is actionable instead of a bare "unavailable".
+            try:
+                from .browser_read import find_chromium
+
+                chromium = find_chromium()
+            except Exception:
+                chromium = None
+            if chromium is None and not hub.extension_sockets:
+                obs.status = BROWSER_DISCONNECTED
+                answer = (f"{answer}\n\n{browser_requirement_text()}")
+        ok = bool(res.get("ok") and res.get("price") is not None)
+    else:
+        from .monitor_check import fetch_observation_with_browser_fallback
+
+        try:
+            raw = await asyncio.to_thread(
+                fetch_observation_with_browser_fallback, url)
+        except Exception as exc:
+            try:
+                from .browser_read import find_chromium
+
+                chromium = find_chromium()
+            except Exception:
+                chromium = None
+            obs = build_observation(
+                {"ok": False, "reason": str(exc), "url": url},
+                url=url, title=title, condition=condition,
+                previous=previous)
+            if chromium is None and not hub.extension_sockets:
+                obs.status = BROWSER_DISCONNECTED
+                answer = (f"Could not check {title}: {exc}\n\n"
+                          f"{browser_requirement_text()}")
+            else:
+                answer = f"Could not check {title}: {exc}"
+            ok = False
+            raw = None
+        if raw is not None:
+            obs = build_observation(
+                None, raw, url=url, title=title,
+                condition=condition, previous=previous)
+            if obs.condition_met is None and condition:
+                answer = (f"Checked {title} — no change could be evaluated "
+                          f"({obs.reason or 'no comparable previous observation'}). "
+                          f"See {url}")
+                ok = bool(obs.ok)
+            elif obs.status == "changed":
+                detail = ""
+                if obs.price is not None:
+                    detail = f" — now ₹{obs.price:g}" if obs.currency in (None, "INR") else f" — now {obs.price}"
+                answer = f"🔔 {title} changed{detail}. {url}"
+                ok = bool(obs.ok)
+            elif obs.status == "unchanged":
+                answer = f"No change for {title} — still the same. {url}"
+                ok = bool(obs.ok)
+            else:
+                excerpt = (obs.text_excerpt or "")[:160].replace("\n", " ")
+                answer = f"Checked {title}: {excerpt or 'page read OK'}. {url}" if obs.ok else f"Could not check {title}: {obs.reason or 'read failed'}"
+                ok = bool(obs.ok)
+    return obs, answer, ok
+
+
+async def _run_observation_job_direct(job: dict[str, Any], *,
+                                      db_path: Optional[str] = None) -> Optional[str]:
+    """Run a scheduled *observation* job as a direct isolated read.
+
+    Stream C generalisation of the price-only ``_run_price_job_direct``:
+    any job whose task type is OBSERVATION (see ``app.task_types`` --
+    price checks, stock checks, website-change checks, release
+    checks) runs here, never through ``run_task``. The agent loop
+    turns such payloads into research missions that produce artifacts
+    (live bug: the Flipkart Onida AC job, 3 Dec 2026, reported a
+    ``check_for_this_...pptx`` instead of a price). An observation
+    job is a read -- static HTTP first, headless-Chromium render
+    second, in a fresh profile that never touches the user's browser
+    tab -- formatted as a short human answer and recorded through the
+    same finalizer (so the short notification and the no-change
+    silence apply, and no artifact is ever minted:
+    ``_collect_run_artifacts`` finds none).
+
+    A failed read still returns a task id: the run is recorded as
+    failed with the honest reason, not silently skipped -- but no
+    research mission and no pptx. When no browser is available for
+    a leg that needs one, the run is recorded with the explicit
+    ``browser_disconnected`` reason
+    (``app.task_types.browser_requirement_text``), never a guessed
+    observation.
+
+    Returns the task id when the job was an observation job and was
+    run directly, else None (the caller then runs the normal
+    ``run_task`` path).
+    """
+    observed = await _observe_job(job, db_path=db_path)
+    if observed is None:
+        return None
+    obs, answer, ok = observed
+    from .allowlist import effective_allowlist
+    effective = effective_allowlist(
+        job.get("allowed_domains") or None, config.ALLOWED_DOMAINS)
+    record = hub.new_task(
+        job["instruction"],
+        chat_id=job.get("conversation_id") or None,
+        allowed_domains=effective,
+        long_horizon=bool(job.get("long_horizon")),
+        background=True,
+    )
+    # Stream 5 (B7): a job cancelled while its direct read ran is
+    # recorded as cancelled, never as completed — the finalizer maps
+    # record.state, so the outbox row and the job row both say
+    # cancelled and no success notification is posted.
+    from .cancellation import is_task_cancelled as _job_is_cancelled
+
+    if _job_is_cancelled(job["id"]):
+        record.state = "cancelled"
+        record.message = "Run cancelled."
+        record.last_observation = obs.to_dict()  # type: ignore[attr-defined]
+        record_job_start(job["id"], record.task_id, db_path=db_path)
+        await _finalize_scheduled_run(job, record.task_id, db_path=db_path)
+        return record.task_id
+    record.state = "completed" if ok else "failed"
+    record.message = answer
+    # Stash the observation on the record for the finalizer: the
+    # next run compares against it (price + text excerpt), and the
+    # outbox diff_data carries it for the same purpose.
+    record.last_observation = obs.to_dict()  # type: ignore[attr-defined]
+    record_job_start(job["id"], record.task_id, db_path=db_path)
+    await _finalize_scheduled_run(job, record.task_id, db_path=db_path)
+    return record.task_id
+
+
+
+
+async def _run_observation_for_record(job: dict[str, Any], record: Any, *,
+                                      db_path: Optional[str] = None) -> bool:
+    """Direct-read half of run-now for a pre-created record (Stream D2).
+
+    Runs :func:`_observe_job` for ``job`` and settles ``record`` with
+    the result, then finalizes exactly like the tick path. The caller
+    (``start_job``) already created the record and recorded the run
+    start, so this only sets state/message/observation and
+    finalizes. Returns True when the direct path ran, False when it
+    does not apply -- the caller then falls back to the agent loop
+    for the same record.
+    """
+    observed = await _observe_job(job, db_path=db_path)
+    if observed is None:
+        return False
+    obs, answer, ok = observed
+    from .cancellation import is_task_cancelled as _job_is_cancelled
+
+    if _job_is_cancelled(job["id"]):
+        record.state = "cancelled"
+        record.message = "Run cancelled."
+    else:
+        record.state = "completed" if ok else "failed"
+        record.message = answer
+    record.last_observation = obs.to_dict()  # type: ignore[attr-defined]
+    await _finalize_scheduled_run(job, record.task_id, db_path=db_path)
+    return True
+
+
+async def _run_observation_or_loop(job: dict[str, Any], record: Any, *,
+                                   db_path: Optional[str] = None) -> None:
+    """Run-now worker for an observation job (Stream D2).
+
+    Direct isolated read when it applies (the same read as a
+    scheduled tick); otherwise the normal agent loop for the
+    pre-created record. The outcome finalizer is attached to this
+    wrapper task by ``start_job``: it settles after the loop does,
+    and the finalizer is exactly-once, so a direct-path run that
+    already finalized inline is a no-op there.
+    """
+    if await _run_observation_for_record(job, record, db_path=db_path):
+        return
+    from .agentLoop import run_task
+
+    await run_task(record.task_id)
+
+
+async def _run_price_job_direct(job: dict[str, Any], *,
+                                db_path: Optional[str] = None) -> Optional[str]:
+    """Backwards-compatible wrapper: the price-only direct path is
+    now the general observation path above. Kept so other streams
+    (and the 25-finding work) calling the old name keep working."""
+    return await _run_observation_job_direct(job, db_path=db_path)
 
 
 async def execute_job(job: dict[str, Any], *, db_path: Optional[str] = None,
@@ -801,6 +1426,25 @@ async def execute_job(job: dict[str, Any], *, db_path: Optional[str] = None,
                                summary=reason, db_path=db_path)
         logger.info("scheduled job %s skipped: %s", job["id"], reason)
         return None
+    # Stream 5 (B7): a job cancelled before its run starts never
+    # runs at all — and is recorded as cancelled, never as
+    # completed. (A cancel landing mid-run is seen by the loop /
+    # the direct observation path, which finalise as cancelled.)
+    from .cancellation import is_task_cancelled as _job_is_cancelled
+
+    if _job_is_cancelled(job["id"]):
+        record_job_outcome(job["id"], "cancelled", "Run cancelled before it started.",
+                           summary="Run cancelled.", db_path=db_path)
+        logger.info("scheduled job %s cancelled before start", job["id"])
+        return None
+    # Observation jobs (price, stock, website-change, release checks)
+    # are direct isolated reads, not research missions (see
+    # _run_observation_job_direct): no pptx, no artifact filename as
+    # the answer, and the short notification + no-change silence
+    # apply through the same finalizer.
+    direct_id = await _run_observation_job_direct(job, db_path=db_path)
+    if direct_id is not None:
+        return direct_id
     task_id, task = start_job(job, db_path=db_path)
     timeout = SCHEDULED_CONFIRM_TIMEOUT_S if confirm_timeout_s is None else confirm_timeout_s
     stalled: dict[str, bool] = {"blocked": False}
@@ -853,9 +1497,38 @@ def start_job(job: dict[str, Any], *, db_path: Optional[str] = None) -> tuple[st
 
     instruction = job["instruction"]
     effective = effective_allowlist(job.get("allowed_domains") or None, config.ALLOWED_DOMAINS)
+    # Stream D2 (Feature 2): run-now for an OBSERVATION job takes the
+    # direct isolated read, not the agent loop. Run-now used to go
+    # through run_task unconditionally, whose extension gate fails the
+    # run ("Blocked: the Chrome extension is not connected") while the
+    # scheduled tick of the SAME job succeeds via the direct path
+    # (seen live 2026-12-03). The record is created up front so
+    # run-now still returns a pollable task id. Non-observation jobs
+    # keep the loop path below unchanged.
+    task_type = job.get("task_type") or _classify_job_task_type(
+        job.get("instruction") or "", job.get("objective") or "")
+    if task_type == "observation":
+        record = hub.new_task(
+            instruction,
+            chat_id=job.get("conversation_id") or None,
+            allowed_domains=effective,
+            long_horizon=bool(job.get("long_horizon")),
+            background=True,
+        )
+        record.state = "planning"
+        record_job_start(job["id"], record.task_id, db_path=db_path)
+        task = asyncio.create_task(
+            _run_observation_or_loop(job, record, db_path=db_path))
+        _job_tasks.add(task)
+        task.add_done_callback(_job_tasks.discard)
+        _attach_run_finalizer(job, record.task_id, task, db_path=db_path)
+        return record.task_id, task
+    # Stream A: the run inherits the job's originating chat, so the
+    # task record, its checkpoints and its completion all belong to
+    # that chat — never chat_id=None (the old wrong-chat leak).
     record = hub.new_task(
         instruction,
-        chat_id=None,
+        chat_id=job.get("conversation_id") or None,
         allowed_domains=effective,
         long_horizon=bool(job.get("long_horizon")),
         background=True,
@@ -916,6 +1589,7 @@ def recover_interrupted_runs(*, db_path: Optional[str] = None) -> list[dict[str,
                 f"Scheduled job failed: {job.get('objective') or job.get('instruction')}. {reason}",
                 diff_data={"task_id": job.get("last_task_id"), "outcome": "failed",
                            "recovered": True},
+                conversation_id=job.get("conversation_id"),
                 db_path=db_path,
             )
             logger.warning("scheduled job %s recovered after restart: %s", job["id"], reason)
@@ -928,9 +1602,17 @@ async def scheduler_loop(stop: asyncio.Event, tick_seconds: float | None = None)
     while not stop.is_set():
         try:
             for job in claim_due_jobs(limit=max(0, 5 - len(running))):
+                # Stream 5 (M10): mark in-flight so the next tick
+                # cannot re-claim this job while its run executes.
+                _IN_FLIGHT_JOBS.add(job["id"])
                 task = asyncio.create_task(execute_job(job))
                 running.add(task)
-                task.add_done_callback(running.discard)
+
+                def _release(_t: "asyncio.Task", _job_id: str = job["id"]) -> None:
+                    running.discard(_t)
+                    _IN_FLIGHT_JOBS.discard(_job_id)
+
+                task.add_done_callback(_release)
         except Exception as exc:  # noqa: BLE001 — the loop must survive a bad claim
             logger.warning("scheduler tick failed: %s", exc)
         try:

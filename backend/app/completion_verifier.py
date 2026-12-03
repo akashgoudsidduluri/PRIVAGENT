@@ -275,6 +275,27 @@ def classify_instruction_type(instruction: str) -> str:
     ):
         return "CONVERSATIONAL"
 
+    # Stream D (Stream B gap): a one-off price check ("check the price
+    # of X", "what is the price of X") is an immediate verified read,
+    # not a research product. Without this, the word "price" in the
+    # research regex below labels every price ask RESEARCH, and Rule 6
+    # then prepends "Research incomplete: No substantive research
+    # sources were examined" to a deterministic answer that never
+    # asked for research. The objective builder is the same
+    # determination the agent loop uses (primary_intent ==
+    # "price_check"): it fires only with a named product/URL and no
+    # monitor / interval / condition / schedule signal, so a watch ask
+    # never lands here. agentLoop keeps its own price_check bypass as
+    # defence in depth for history-resolved cases this context-free
+    # build cannot see ("check the price of this" + a link in history).
+    from .objective import build_objective
+
+    try:
+        if build_objective(instruction).primary_intent == "price_check":
+            return "CONVERSATIONAL"
+    except Exception:
+        pass
+
     # Research patterns
     research_pattern = re.compile(
         r"\b(?:price|search\s+for|find|look\s+up|extract|check\s+price|specs|compare)\b",
@@ -701,6 +722,45 @@ def _verify_monitor_completion(instruction: str, message: str,
             message=f"Watch {action} did not persist: status is {row.get('status')!r}, not {want!r}.\n\n{msg}",
             is_verified=False,
             reason=f"Watch status is {row.get('status')!r} on re-read.",
+        )
+
+    # -- Email-mission confirmations are not product watches: the
+    # setup handler returns a mission summary, never a watch id, and
+    # the mission row lives in email_monitoring_missions, not
+    # monitoring_missions. Without this carve-out a successful setup
+    # was reported as "Monitoring incomplete: no watch was created"
+    # above its own success summary (live 2026-12-03). Verify by
+    # re-read: an ACTIVE email mission in THIS chat, with the stated
+    # frequency when the instruction states one.
+    if "Autonomous Email Intelligence Mission Configured" in msg:
+        from .db import list_email_missions
+
+        missions = [
+            m for m in list_email_missions(db_path=db_path)
+            if m.get("status") == "active"
+            and (not chat_id or m.get("conversation_id") == chat_id)
+        ]
+        if not missions:
+            return VerificationResult(
+                state="failed",
+                message=f"Email monitoring reported configured, but no active email mission exists.\n\n{msg}",
+                is_verified=False,
+                reason="No active email mission on re-read.",
+            )
+        mission = missions[0]
+        from .email_intelligence.mission_setup import parse_frequency_seconds
+
+        want = parse_frequency_seconds(instruction or "")
+        if want is not None and mission.get("frequency_seconds") != want:
+            return VerificationResult(
+                state="failed",
+                message=f"Email monitoring configured, but the stored interval is {mission.get('frequency_seconds')}s, not {want}s.\n\n{msg}",
+                is_verified=False,
+                reason="Email mission interval mismatch on re-read.",
+            )
+        return VerificationResult(
+            state="completed", message=msg, is_verified=True,
+            reason=f"Email mission {mission['id']} active on re-read.",
         )
 
     # -- Creation / already-running / updated confirmations.

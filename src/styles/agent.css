@@ -2257,6 +2257,15 @@ html {
   font-size: 12px;
 }
 
+.llm-section-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.75;
+  margin: 6px 0 0;
+}
+
 .llm-field > span {
   font-family: var(--font-mono);
   font-size: 10px;

@@ -103,107 +103,39 @@ _EMBEDDED_PRIVATE_IP_RE = re.compile(
 def _canonical_ipv4(hostname: str) -> str | None:
     """Canonical dotted-quad for an ``inet_aton``-style numeric host.
 
-    :func:`ipaddress.ip_address` only accepts canonical dotted quads,
-    but resolvers (and therefore urllib) also accept decimal
-    (``2130706433``), hex (``0x7f000001``), octal (``0177.0.0.1``) and
-    short (``127.1``) forms — all of which sailed past the IP-literal
-    check below and were only caught by the DNS-rebinding check, which
-    in practice never runs (see :func:`_validate_monitor_url`).
-    Normalizing here makes the IP check see the address the resolver
-    will actually use. Returns None for ordinary hostnames.
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5): one shared
+    canonicalisation for every fetch path, never a per-path copy.
     """
-    try:
-        packed = socket.inet_aton(hostname)
-    except (OSError, ValueError):
-        return None
-    return socket.inet_ntoa(packed)
+    from .url_safety import canonical_ipv4
+
+    return canonical_ipv4(hostname)
 
 
 def _ip_is_public_or_fixture(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> tuple[bool, str | None]:
-    """True for a public address, or the 127.0.0.1 fixture address."""
-    if str(ip) == _FIXTURE_HOST:
-        return True, None
-    if isinstance(ip, ipaddress.IPv6Address):
-        # NAT64 / IPv4-mapped IPv6: judge the embedded IPv4 address.
-        for prefix in (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::ffff:0:0/96")):
-            if ip in prefix:
-                embedded = ipaddress.ip_address(ip.packed[-4:])
-                return _ip_is_public_or_fixture(embedded)
-    if (ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved
-            or ip.is_multicast or str(ip) == "169.254.169.254"):
-        return False, f"Address '{ip}' is private, loopback, or cloud metadata."
-    return True, None
+    """True for a public address, or the 127.0.0.1 fixture address.
+
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5).
+    """
+    from .url_safety import ip_is_safe
+
+    return ip_is_safe(ip, allow_fixture=True)
 
 
 def _validate_monitor_url(url: str) -> tuple[bool, str | None]:
-    """Fail-closed URL gate for the HTTP monitor check."""
-    if not url or not isinstance(url, str):
-        return False, "Empty monitor URL."
-    try:
-        parts = urllib.parse.urlsplit(url.strip())
-    except ValueError as exc:
-        return False, f"Malformed URL: {exc}"
-    if parts.scheme not in ("http", "https"):
-        return False, f"Disallowed scheme '{parts.scheme}': only http and https are permitted."
-    if parts.username or parts.password:
-        return False, "Embedded credentials in URL authority are prohibited."
-    # A trailing dot is insignificant in DNS ("localhost." is
-    # "localhost") but defeated the internal-hostname check below, so
-    # strip it before any hostname comparison.
-    hostname = (parts.hostname or "").lower().strip().rstrip(".")
-    if not hostname:
-        return False, "Empty hostname."
-    if (hostname in _INTERNAL_HOSTNAMES or hostname.endswith(".internal")
-            or hostname.endswith(".local") or hostname.endswith(".localhost")):
-        return False, f"Access to private/internal host '{hostname}' is blocked."
-    try:
-        ip = ipaddress.ip_address(hostname)
-    except ValueError:
-        ip = None
-    if ip is None:
-        # Non-canonical IPv4 forms (decimal / hex / octal / short):
-        # judge the canonical address the resolver will use.
-        canonical = _canonical_ipv4(hostname)
-        if canonical is not None:
-            ip = ipaddress.ip_address(canonical)
-    if ip is not None:
-        return _ip_is_public_or_fixture(ip)
-    if _EMBEDDED_PRIVATE_IP_RE.search(hostname):
-        return False, f"Embedded private IP pattern in hostname '{hostname}' is blocked."
-    if "%" in hostname:
-        # A '%' here is never a legitimate DNS name (a valid IPv6
-        # zone id was already consumed by the IP-literal check above):
-        # it is a percent-encoded host such as %31%32%37.0.0.1, which
-        # no resolver will answer for. Reject rather than pass an
-        # unparseable host to the fetcher.
-        return False, f"Percent-encoded hostname '{hostname}' is blocked."
-    # DNS rebinding defence, only when the fetch goes direct. When a
-    # proxy is configured for this URL the proxy resolves the host;
-    # local DNS in this VM answers every public name with a CGNAT
-    # address, so checking it here would reject every real page.
-    # NOTE (2026-11-27, verified by probe): on Linux
-    # ``urllib.request.proxy_bypass`` returns False for every host
-    # except those in ``no_proxy`` — and False for ALL hosts when no
-    # proxy is configured at all (it falls through to the macOS
-    # sysconf path). So in practice this check runs only for
-    # ``no_proxy`` hosts (localhost / 127.0.0.1 / ::1 here), which the
-    # checks above already handle. The rebinding defence for proxied
-    # fetches therefore rests on the egress proxy, and the literal /
-    # canonical-IP checks above are the operative defence in this
-    # module. Do not "fix" this by always resolving: the local DNS
-    # answer (CGNAT 198.18.0.0/15, ``is_private``) would reject every
-    # real page.
-    if urllib.request.proxy_bypass(hostname):
-        try:
-            addr_info = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
-        except (socket.gaierror, socket.herror, TimeoutError, OSError) as exc:
-            return False, f"Hostname '{hostname}' does not resolve ({exc})."
-        for *_, sockaddr in addr_info:
-            resolved = ipaddress.ip_address(sockaddr[0])
-            safe, err = _ip_is_public_or_fixture(resolved)
-            if not safe:
-                return False, f"Hostname '{hostname}' resolves to private/internal IP '{resolved}' ({err})."
-    return True, None
+    """Fail-closed URL gate for the HTTP monitor check.
+
+    Delegates to :mod:`app.url_safety` (Stream 3 B3/H5): the monitor
+    policy admits the ``127.0.0.1`` fixture address and runs the DNS
+    rebinding check only for ``no_proxy`` hosts (when a proxy is
+    configured the proxy resolves the host, and this VM's local DNS
+    answers every public name with a CGNAT address, so a local DNS
+    check would reject every real page — see the
+    :mod:`app.url_safety` docstring). The literal / canonical-IP
+    checks are the operative defence here.
+    """
+    from .url_safety import validate_monitor_url
+
+    return validate_monitor_url(url)
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -670,9 +602,11 @@ def _fetch_once(url: str, *, timeout: float, max_bytes: int) -> dict[str, Any]:
     ``truncated: True`` on the observation); the parser also caps
     retained text, so memory stays bounded on any page.
     """
+    from .url_safety import safe_url_for_log
+
     ok, reason = _validate_monitor_url(url)
     if not ok:
-        raise ValueError(f"Monitor HTTP check refused {url}: {reason}")
+        raise ValueError(f"Monitor HTTP check refused {safe_url_for_log(url)}: {reason}")
     request = urllib.request.Request(url, method="GET", headers={
         "User-Agent": "PrivAgent-monitor/1.0 (read-only watch; +https://github.com/Prateek2007-cmd/PRIVAGENT)",
         "Accept": "text/html, application/json;q=0.9, text/plain;q=0.9",
@@ -698,10 +632,10 @@ def _fetch_once(url: str, *, timeout: float, max_bytes: int) -> dict[str, Any]:
                 try:
                     payload = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
                 except ValueError as exc:
-                    raise ValueError(f"Monitor HTTP check refused unparseable JSON from {url}") from exc
+                    raise ValueError(f"Monitor HTTP check refused unparseable JSON from {safe_url_for_log(url)}") from exc
                 observation = extract_json_product(payload)
                 if not observation:
-                    raise ValueError(f"Monitor HTTP check refused JSON with no product from {url}")
+                    raise ValueError(f"Monitor HTTP check refused JSON with no product from {safe_url_for_log(url)}")
                 observation["url"] = url
                 observation["truncated"] = truncated
                 return observation
@@ -732,7 +666,7 @@ def _fetch_once(url: str, *, timeout: float, max_bytes: int) -> dict[str, Any]:
             parser.feed(decoder.decode(b"", final=True))
             parser.close()
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Monitor HTTP check failed for {url}: HTTP {exc.code}") from exc
+        raise RuntimeError(f"Monitor HTTP check failed for {safe_url_for_log(url)}: HTTP {exc.code}") from exc
     observation = parser.result()
     observation["text"] = html.unescape(observation["text"])
     observation["url"] = url
@@ -741,7 +675,8 @@ def _fetch_once(url: str, *, timeout: float, max_bytes: int) -> dict[str, Any]:
 
 
 def fetch_observation(url: str, *, timeout: float = FETCH_TIMEOUT_S,
-                      max_bytes: int = MAX_STREAM_BYTES) -> dict[str, Any]:
+                      max_bytes: int = MAX_STREAM_BYTES,
+                      attempts: int = _FETCH_ATTEMPTS) -> dict[str, Any]:
     """GET a public page and return the observation for the detector.
 
     Raises ValueError on a refused URL or a non-HTML/non-JSON body,
@@ -752,9 +687,14 @@ def fetch_observation(url: str, *, timeout: float = FETCH_TIMEOUT_S,
     with a 2s then 5s backoff first: a transient blip must not mark
     a watch failed. Refusals (bad URL, non-HTML) and HTTP errors are
     definitive and raise at once. Oversize bodies are truncated,
-    not refused (Stream A).
+    not refused (Stream A). ``attempts`` bounds the retry loop — a
+    one-off price read passes 1 so a dead page fails fast instead
+    of burning the backoff in a chat reply.
     """
-    for attempt in range(_FETCH_ATTEMPTS):
+    attempts = max(1, int(attempts))
+    from .url_safety import safe_url_for_log
+
+    for attempt in range(attempts):
         try:
             observation = _fetch_once(url, timeout=timeout, max_bytes=max_bytes)
             # R5-02 parity with the browser path (privacy.py): a bare
@@ -772,9 +712,9 @@ def fetch_observation(url: str, *, timeout: float = FETCH_TIMEOUT_S,
                 observation["text"] = _redact_bare_otp_codes(text)
             return observation
         except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-            if attempt + 1 >= _FETCH_ATTEMPTS:
+            if attempt + 1 >= attempts:
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-                raise RuntimeError(f"Monitor HTTP check failed for {url}: {reason}") from exc
+                raise RuntimeError(f"Monitor HTTP check failed for {safe_url_for_log(url)}: {reason}") from exc
             time.sleep(_FETCH_BACKOFF_S[attempt])
 
 
@@ -790,16 +730,182 @@ def check_monitor_http(mission_id: str, url: str, *, db_path: str | None = None,
     mission failed in that case.
     """
     from .change_detector import evaluate_observation
+    from .url_safety import safe_url_for_log
 
-    observation = fetch_observation(url, timeout=timeout)
+    # Browser fall-through: a page the HTTP read cannot fetch (503,
+    # JS-rendered, anti-bot) is rendered in headless Chromium
+    # instead of failing the tick — see
+    # fetch_observation_with_browser_fallback.
+    observation = fetch_observation_with_browser_fallback(url, timeout=timeout)
     event = evaluate_observation(mission_id, observation, task_id=task_id, db_path=db_path)
     if event:
         from .audit import append_event
 
         append_event(
             "monitor_alert",
-            f"Monitor {mission_id} alert on {url}: {event.get('summary', '')}",
+            f"Monitor {mission_id} alert on {safe_url_for_log(url)}: {event.get('summary', '')}",
             actor="monitor",
             task_id=task_id,
         )
     return event
+
+
+# ---------------------------------------------------------------------------
+# One-off price read (Stream B price_check)
+# ---------------------------------------------------------------------------
+
+# A chat reply must not wait on the watch path's retry backoff: one
+# attempt, short timeout, and the failure is a value, not an
+# exception — the caller answers honestly from it.
+PRICE_READ_TIMEOUT_S = 5.0
+
+
+def _site_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
+def fetch_observation_with_browser_fallback(
+        url: str, *, timeout: float = FETCH_TIMEOUT_S,
+        max_bytes: int = MAX_STREAM_BYTES,
+        browser_attempts: int = 2) -> dict[str, Any]:
+    """Fetch a page observation, falling through to the browser.
+
+    Tries the fast HTTP read first; on a fetch failure — HTTP 503,
+    timeout, transport error — it renders the page in headless
+    Chromium and parses the rendered DOM with the same extraction.
+    This is now a thin wrapper over the adaptive retrieval ladder
+    (:func:`app.adaptive_retrieval.retrieve_observation`, B1): the
+    HTTP leg runs first (``timeout`` here is the HTTP leg's timeout;
+    ``max_bytes`` the HTTP leg's stream cap), and the browser leg
+    (headless Chromium, ``browser_attempts`` renders) runs only on
+    an HTTP failure or when the static page carries no validated
+    field for the objective. A page whose HTTP read succeeds is
+    never re-rendered: the browser is a fall-through for pages the
+    HTTP read cannot read, not a second read of every page.
+
+    Two deliberate changes vs the old ad-hoc implementation:
+
+    * A page that reports auth-required / human-verification /
+      anti-bot (a 200 serving a captcha, a 401) now RAISES instead
+      of returning the challenge text as an observation — the ladder
+      stops there by design (``detect_blocked``) and a challenge
+      page must never become a monitoring baseline.
+    * Both legs failing raises the HTTP failure with the browser
+      failure appended, so the caller can record an honest failure
+      instead of a guessed observation. The returned observation
+      carries ``"rendered": True`` when it came from the browser,
+      ``False`` otherwise.
+    """
+    from .adaptive_retrieval import RetrievalMethod, retrieve_observation
+    from .url_safety import safe_url_for_log
+
+    result = retrieve_observation(
+        url, objective="observation", allow_browser=True,
+        http_timeout_s=timeout, http_max_bytes=max_bytes,
+        browser_attempts=browser_attempts)
+    if result.status in ("ok", "no_data") and result.observation is not None:
+        observation = dict(result.observation)
+        observation["rendered"] = result.method in (
+            RetrievalMethod.BROWSER, RetrievalMethod.OCR_PERCEPTION)
+        return observation
+    if result.status == "blocked":
+        raise RuntimeError(
+            f"Monitor check failed for {safe_url_for_log(url)}: page requires "
+            f"{(result.blocked_kind.value if result.blocked_kind else 'verification')} "
+            f"({result.reason}); the browser leg was not used to evade it"
+        )
+    raise RuntimeError(
+        f"Monitor check failed for {safe_url_for_log(url)}: {result.reason or 'all retrieval legs failed'}"
+    )
+
+
+def read_price_once(url: str, *, timeout: float = PRICE_READ_TIMEOUT_S,
+                    allow_browser: bool = True,
+                    browser_attempts: int = 2) -> dict[str, Any]:
+    """Read the price of one product page, once, with no side effects.
+
+    Tries the HTTP read first (same SSRF-guarded fetch as the watch
+    path), then — on an HTTP failure (503, timeout, transport
+    error) or when the fetched page carries no validated price
+    field — falls through to a headless-Chromium render of the
+    page (:mod:`app.browser_read`), which sees what only the
+    browser renders. This is the Phase 2 H2 fix: an HTTP failure
+    used to end the turn with "Price unavailable" even though the
+    page has a price; now the browser path is tried before the
+    caller is told the price cannot be read.
+
+    B1: the read now runs through the adaptive retrieval ladder
+    (:func:`app.adaptive_retrieval.retrieve_observation`) instead
+    of ad-hoc HTTP-then-browser code here — one ladder, one
+    blocked-detection rule, one attempt trail for the one-off
+    check, the watch tick (``fetch_observation_with_browser_fallback``)
+    and the scheduled price job (which calls this function).
+
+    The price is extracted ONLY from a validated structured field
+    (JSON-LD Product/Offer, microdata ``itemprop=price``,
+    ``og:price:amount`` / ``product:price:amount`` meta, or a
+    price-classed element — see :func:`extract_product_price`),
+    in the HTTP HTML or in the rendered DOM. Nothing is persisted,
+    no watch or job is created, no alert is evaluated.
+
+    Returns ``{"ok": True, "price": float | None, "currency": ...,
+    "product_name": ... | None, "site": ..., "url": ..., "source":
+    ... | None, "reason": ... | None, "rendered": bool}``.
+    ``price`` is None exactly when no validated price field exists
+    on the page — the caller must answer "Price unavailable on
+    <site> — <reason>", never guess a price and never substitute
+    the link for one. ``ok`` is False only for a fetch/validation
+    failure (also carried as ``reason``); a fetched page with no
+    price field is ``ok`` True with ``price`` None, so the two
+    cases stay distinguishable. ``rendered`` is True when the price
+    came from the browser-rendered DOM. A blocked page (captcha /
+    login wall / anti-bot) is ``ok`` False: the page refused to
+    show its content, so "no price field" would be a lie about it.
+    """
+    site = _site_of(url)
+    from .adaptive_retrieval import RetrievalMethod, retrieve_observation
+    from .url_safety import safe_url_for_log
+
+    result = retrieve_observation(
+        url, objective="price", allow_browser=allow_browser,
+        http_timeout_s=timeout, browser_attempts=browser_attempts)
+    obs = result.observation or {}
+    price_info = obs.get("price_info") or {}
+    price = price_info.get("price")
+    if price is None:
+        price = obs.get("price")
+    name = price_info.get("name") or obs.get("product_name")
+    rendered = result.method in (
+        RetrievalMethod.BROWSER, RetrievalMethod.OCR_PERCEPTION)
+    if result.status == "ok":
+        return {"ok": True, "price": float(price),
+                "currency": price_info.get("currency"),
+                "product_name": name, "site": site, "url": safe_url_for_log(url, max_len=2000),
+                "source": price_info.get("source"),
+                "rendered": rendered, "reason": None}
+    if result.status == "no_data":
+        # Page read fine on one or both legs, but no validated price
+        # field anywhere — a property of the page, not a fetch failure.
+        return {"ok": True, "price": None, "currency": None,
+                "product_name": name, "site": site, "url": safe_url_for_log(url, max_len=2000),
+                "source": None, "rendered": rendered,
+                "reason": ("no price field found on the page, in the "
+                           "server-rendered HTML or the browser-rendered "
+                           "DOM (no JSON-LD offer, microdata, price meta "
+                           "or price element)")}
+    if result.status == "blocked":
+        kind = result.blocked_kind.value if result.blocked_kind else "verification"
+        return {"ok": False, "price": None, "currency": None,
+                "product_name": name, "site": site, "url": safe_url_for_log(url, max_len=2000),
+                "source": None, "rendered": rendered,
+                "reason": (f"page requires {kind} ({result.reason}); "
+                           "the browser leg was not used to evade it")}
+    # "unavailable" (both legs failed, or no browser leg existed):
+    # the ladder's reason already names both attempts honestly.
+    return {"ok": False, "price": None, "currency": None,
+            "product_name": name, "site": site, "url": safe_url_for_log(url, max_len=2000),
+            "source": None, "rendered": rendered,
+            "reason": result.reason or "all retrieval legs failed"}

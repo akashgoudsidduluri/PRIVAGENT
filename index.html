@@ -52,6 +52,8 @@
             <li><strong>0 bytes</strong><span>leaked by design</span></li>
             <li><strong>100%</strong><span>on-device redaction</span></li>
           </ul>
+          <!-- Stream G: 3D privacy-loop orb (zero-dep canvas, src/visuals/orb.ts) -->
+          <canvas id="heroOrb" class="demo-hero-orb reveal" aria-hidden="true"></canvas>
         </div>
         <!-- Hero Product Proof: Split DOM Redaction Card -->
         <div class="redact-flow reveal" aria-label="On-device redaction: raw DOM in, sanitized tokens out">
@@ -289,5 +291,14 @@
   </footer>
 
   <script type="module" src="/src/main.ts"></script>
+  <script type="module">
+    // Stream G: hero orb — decorative 3D visual only, no data.
+    // Its sizing lives in main.css (.demo-hero-orb); the panel
+    // stylesheet stays agent-entry-only so the built agent page
+    // keeps exactly one stylesheet (see tests/ui_flicker.test.mjs).
+    import { mountOrb } from "/src/visuals/orb.ts";
+    const heroOrb = document.getElementById("heroOrb");
+    if (heroOrb) mountOrb(heroOrb);
+  </script>
 </body>
 </html>

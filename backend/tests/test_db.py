@@ -216,3 +216,138 @@ def test_extract_mission_facts():
     assert facts["canonical_url"] == "https://www.amazon.in/dp/B0XYZ"
     assert "Realme 15 Pro" in facts["target_item"]
     assert "under 25000" in facts["core_constraint"]
+
+
+def test_task_record_scrubs_and_encrypts_pii(temp_db):
+    # Stream D (Stream C patch): a pasted card number / OTP in the
+    # instruction or message must never persist as raw bytes in the DB
+    # file, and the read path must return the scrubbed text.
+    card = "4111 2222 3333 4444"
+    otp = "849201"
+    db.save_task_record(
+        "task-pii", chat_id="chat-1",
+        instruction=f"pay with card {card} for the order",
+        state="completed", steps_done=1,
+        message=f"done, OTP was {otp}", db_path=temp_db)
+    raw = open(temp_db, "rb").read()
+    assert card.encode() not in raw
+    assert otp.encode() not in raw
+    assert b"4111" not in raw
+    rec = db.get_task_record("task-pii", db_path=temp_db)
+    assert rec is not None and rec["state"] == "completed"
+    assert card not in (rec["instruction"] or "")
+    assert otp not in (rec["message"] or "")
+    # Legacy plaintext rows still read through unchanged.
+    with db.get_connection(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_records (task_id, chat_id, instruction, state, steps_done, message, intent, created_at, updated_at)"
+            " VALUES ('task-legacy', 'chat-1', 'plain instruction', 'completed', 1, 'plain message', NULL, 0, 0)")
+    legacy = db.get_task_record("task-legacy", db_path=temp_db)
+    assert legacy is not None and legacy["instruction"] == "plain instruction"
+    assert legacy["message"] == "plain message"
+
+
+def test_cached_connection_reused_and_warm_leaves_no_rows(temp_db):
+    # Latency fix 2026-12-03: the checkpoint path reuses one handle per
+    # thread so the first-commit WAL fsync (~15-120 ms on this VM) is
+    # paid once, not once per step — see
+    # test_first_step_phases_are_small_after_a_cold_key.
+    c1 = db.cached_connection(temp_db)
+    assert db.cached_connection(temp_db) is c1
+    db.warm_connection(temp_db)
+    assert db.cached_connection(temp_db) is c1
+    with db.get_connection(temp_db) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM user_preferences WHERE key='__warmup__'"
+        ).fetchone()[0] == 0
+    db.save_task_checkpoint(
+        task_id="cache-1", conversation_id="default", session_id=None,
+        step_index=1, last_url="", history=[],
+        working_memory={"instruction": "x"}, db_path=temp_db, conn=c1)
+    assert db.get_task_checkpoint("cache-1", db_path=temp_db)["step_index"] == 1
+    db.close_cached_connections()
+    assert db.cached_connection(temp_db) is not c1
+    db.close_cached_connections()
+
+# --- C1: a corrupt / non-SQLite file at the DB path must not kill boot ---
+#
+# backend/data/privagent.db shipped as the 5-byte word "dummy", and
+# main.py calls db.init_db() at import time, so the backend died at
+# startup with "file is not a database". Recovery: the file is moved
+# aside as <name>.corrupt-<timestamp>.bak (never deleted) and a fresh
+# database is created. A real database is never touched.
+
+import glob
+import sqlite3
+
+
+def test_init_db_recovers_from_dummy_file(tmp_path, caplog):
+    path = tmp_path / "privagent.db"
+    path.write_bytes(b"dummy")
+    db.init_db(str(path))
+    backups = glob.glob(str(path) + ".corrupt-*.bak")
+    assert len(backups) == 1
+    assert open(backups[0], "rb").read() == b"dummy"  # quarantined, never deleted
+    assert path.read_bytes()[:16] == b"SQLite format 3\x00"
+    tables = {
+        row[0]
+        for row in sqlite3.connect(str(path)).execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    assert {"chats", "messages", "task_records", "scheduled_jobs"} <= tables
+    assert "PRIVAGENT_DB_PATH" in caplog.text
+    # The recovered DB is usable afterwards.
+    chat = db.create_chat(title="After recovery", db_path=str(path))
+    assert db.get_chat(chat["id"], db_path=str(path))["title"] == "After recovery"
+
+
+def test_init_db_recovers_from_valid_header_corrupt_pages(tmp_path):
+    # Corruption that only surfaces on first use (valid header, garbage
+    # pages) must recover the same way, not raise out of init_db.
+    path = tmp_path / "deep.db"
+    path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 5000)
+    db.init_db(str(path))
+    assert len(glob.glob(str(path) + ".corrupt-*.bak")) == 1
+    assert path.read_bytes()[:16] == b"SQLite format 3\x00"
+    assert db.create_chat(title="Recovered", db_path=str(path))["title"] == "Recovered"
+
+
+def test_init_db_leaves_real_db_untouched(tmp_path):
+    path = tmp_path / "real.db"
+    db.init_db(str(path))
+    chat = db.create_chat(title="Keep me", db_path=str(path))
+    before = path.read_bytes()
+    db.init_db(str(path))
+    assert path.read_bytes() == before
+    assert glob.glob(str(path) + ".corrupt-*.bak") == []
+    assert db.get_chat(chat["id"], db_path=str(path))["title"] == "Keep me"
+
+
+def test_get_connection_recovers_from_dummy_file(tmp_path):
+    path = tmp_path / "conn.db"
+    path.write_bytes(b"dummy")
+    with db.get_connection(str(path)) as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    assert len(glob.glob(str(path) + ".corrupt-*.bak")) == 1
+
+
+def test_cached_connection_recovers_from_dummy_file(tmp_path):
+    # The cached-connection path must not bypass init_db's recovery.
+    path = tmp_path / "cached.db"
+    path.write_bytes(b"not sqlite at all, longer than 100 bytes" + b"." * 100)
+    try:
+        conn = db.cached_connection(str(path))
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        db.close_cached_connections()
+    assert len(glob.glob(str(path) + ".corrupt-*.bak")) == 1
+    assert path.read_bytes()[:16] == b"SQLite format 3\x00"
+
+
+def test_empty_db_file_is_not_corrupt(tmp_path):
+    path = tmp_path / "empty.db"
+    path.write_bytes(b"")
+    db.init_db(str(path))
+    assert glob.glob(str(path) + ".corrupt-*.bak") == []
+    assert db.create_chat(title="Empty is fine", db_path=str(path))["title"] == "Empty is fine"

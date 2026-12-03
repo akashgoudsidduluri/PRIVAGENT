@@ -17,8 +17,17 @@ SETUP_TRIGGER = re.compile(
     # "second" is excluded from the bare form ("every second Tuesday"
     # is a weekday, not an interval). The mailbox may carry ".com"
     # ("outlook.com"/"gmail.com") — the filler window cannot cross a ".".
-    r"\b(?:check|scan|monitor)\s+(?:my\s+)?(?:e-?mails?|mail|inbox|gmail(?:\.com)?|outlook(?:\.com)?)\b[^.]{0,60}?\bevery\s+(?:\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|(?:hours?|hrs?|minutes?|mins?|days?))\b|"
-    r"\b(?:continuously\s+scan|monitor|moinitor|scan\s+and\s+clean|clean\s+up|cleanup|scan\s+my)\s+(?:my\s+)?emails?\b|"
+    # The mail noun is bare "mails" as well as "email(s)": "mail" alone
+    # cannot match "mails" (the \b after "mail" fails before "s"), so
+    # "scan my mails every 10 mins" used to miss this trigger entirely
+    # and fall to the model sink, which hallucinated a setup. A short
+    # topic phrase may sit between the verb and the mailbox
+    # ("scan for internship mails every 10 mins", "scan internship
+    # mails every 10 mins") — at most 3 filler words, and the mailbox
+    # noun itself must still follow, so "scan for jobs every 10 mins"
+    # (no mailbox noun) does NOT match.
+    r"\b(?:check|scan|monitor)\s+(?:my\s+|for\s+)?(?:[a-z][a-z'-]*\s+){0,3}?(?:e-?mails?|mails?|mail|inbox|gmail(?:\.com)?|outlook(?:\.com)?)\b[^.]{0,60}?\bevery\s+(?:\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|(?:hours?|hrs?|minutes?|mins?|days?))\b|"
+    r"\b(?:continuously\s+scan|monitor|moinitor|scan\s+and\s+clean|clean\s+up|cleanup|scan\s+my)\s+(?:my\s+)?(?:e-?mails?|mails?)\b|"
     r"\b(?:identify\s+unnecessary\s+emails|remove\s+unnecessary|detect\s+important\s+emails|email\s+monitoring)\b|"
     r"\b(?:remind|notify|alert)\s+(?:me\s+)?(?:if|when|about)\s+.*?\b(?:emails?|mails?|inbox)\b|"
     r"\b(?:emails?|mails?|inbox)\b.*?\b(?:notify|alert|remind)\s+me\b|"
@@ -273,7 +282,13 @@ _INTERVAL_VERB_RE = re.compile(
     # Bare cadence ("check every hour", "every day") means one unit.
     # "second" is excluded: "every second Tuesday" is a weekday.
     r"|\b(?:check|scan|monitor|sync|refresh|change)\b[^.]{0,40}?\bevery\s+(?:hours?|hrs?|minutes?|mins?|days?)\b"
-    r"|^\s*every\s+(?:hours?|hrs?|minutes?|mins?|days?)\b",
+    r"|^\s*every\s+(?:hours?|hrs?|minutes?|mins?|days?)\b"
+    # "change it to 5 mins" has no "every" — the "to N <unit>" chat
+    # form. The routing gate (should_route_email_interval) still
+    # requires an active mission + a configure_email_polling
+    # objective (or no objective at all), so a timer/reminder phrasing
+    # with no email context cannot hijack this branch.
+    r"|\b(?:change|set|make|update)\b[^.]{0,40}?\bto\s+\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b",
     re.IGNORECASE,
 )
 # A non-email object means the interval change is not about email:
@@ -330,6 +345,21 @@ def get_active_email_mission(chat_id: Optional[str] = None, db_path: Optional[st
     return None
 
 
+def get_email_mission_for_chat(chat_id: Optional[str] = None, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """The email mission for this chat, active OR paused. Resume needs
+    the paused one: get_active_email_mission returns None for it, so
+    a bare 'resume' could never reach the chat-update branch — and the
+    turn fell to the product-watch handler, which resumed only the
+    mirror row while the email mission stayed paused (live 2026-12-03)."""
+    if not chat_id:
+        return None
+    missions = [m for m in db.list_email_missions(db_path=db_path) if m.get("conversation_id") == chat_id]
+    for m in missions:
+        if m.get("status") == "active":
+            return m
+    return missions[0] if missions else None
+
+
 async def handle_email_interval_change(
     instruction: str,
     chat_id: Optional[str] = None,
@@ -337,8 +367,14 @@ async def handle_email_interval_change(
 ) -> str:
     """Change the active email mission's check interval. The reply
     quotes the value read back from the DB, so it cannot claim an
-    update that did not persist."""
-    secs = parse_frequency_seconds(instruction)
+    update that did not persist. Accepts both the setup form
+    ("check every 5 minutes") and the chat form ("change it to
+    5 mins") — the latter has no "every", so the setup parser alone
+    returns None for it and the turn used to fail honestly instead
+    of updating."""
+    from .sync_engine import _parse_chat_frequency
+
+    secs = _parse_chat_frequency(instruction)
     if secs is None:
         return "I couldn't tell what interval you want. Say it like 'check every 5 minutes'."
     mission = get_active_email_mission(chat_id, db_path=db_path)
@@ -755,8 +791,9 @@ async def handle_email_intelligence_instruction(
             f"{expired_note}\n\n"
             f"To enable continuous email monitoring on your real inbox:\n"
             f"1. Open the **Connectors** tab in the Control Center.\n"
-            f"2. Enter your OAuth credentials or paste a valid **Access Token** / **Refresh Token**.\n"
+            f"2. If a Google account is already connected but stale, disconnect it, then connect Google again and choose the right account when Google asks.\n"
             f"3. Return here and prompt me again (e.g. *'Monitor my email and delete unnecessary emails'*).\n\n"
+            f"Never paste an access token or refresh token in chat — connect once through Connectors instead.\n\n"
             f"*(Tip: To test email automation right now in sandbox mode, say: 'Monitor my email using demo sandbox'.)*"
         )
 

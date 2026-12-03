@@ -285,6 +285,31 @@ def resolve_dispatch(
                 await_input=False,
                 keyword_rule=classification.reason,
             )
+    # Rule 2b (Stream B): a deterministic price_check objective is a
+    # one-off chat read, never a browser task — even when the legacy
+    # keyword intent says browser (a pasted product URL makes the
+    # legacy classifier say NEW_BROWSER_TASK, so without this rule
+    # "check the price of X on <url>" runs a browser task and the
+    # price_check chain never sees it). The objective guard already
+    # excludes every watch/interval/condition/schedule signal, so
+    # overriding here can never mint a watch or a job: the chat chain
+    # reads the price from the pasted URL, or falls through
+    # conversationally when there is no URL.
+    if (
+        source == "deterministic"
+        and primary == "price_check"
+        and classification.is_browser
+    ):
+        return DispatchDecision(
+            is_browser=False,
+            source=source,
+            objective_type=primary,
+            legacy_intent=legacy_intent,
+            overridden=True,
+            effective_intent=TaskIntent.NON_BROWSER,
+            await_input=False,
+            keyword_rule=classification.reason,
+        )
     # Rule 3: legacy stands.
     return DispatchDecision(
         is_browser=classification.is_browser,
@@ -1508,9 +1533,13 @@ EMAIL_SCAN_MISSION_PATTERN = re.compile(
     # the EMAIL_TRIGGER step, which would otherwise send any "check my
     # gmail" to the browser. Cadence may be numbered or bare ("every
     # hour"); "second" is excluded from the bare form. The mailbox may
-    # carry ".com" ("outlook.com"/"gmail.com").
-    r"\b(?:check|scan|monitor)\s+(?:my\s+)?(?:e-?mails?|mail|inbox|gmail(?:\.com)?|outlook(?:\.com)?)\b[^.]{0,60}?\bevery\s+(?:\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|(?:hours?|hrs?|minutes?|mins?|days?))\b|"
-    r"\b(?:continuously\s+scan|monitor|moinitor|scan\s+and\s+clean|clean\s+up\s+my|cleanup\s+my|scan\s+my)\s+(?:my\s+)?(?:e-?mails?|mailbox|inbox)\b|"
+    # carry ".com" ("outlook.com"/"gmail.com"). The mail noun is bare
+    # "mails" as well as "email(s)" ("mail" alone cannot match "mails":
+    # the \b after "mail" fails before "s"), and a short topic phrase
+    # may sit between the verb and the mailbox ("scan for internship
+    # mails every 10 mins") — kept in sync with mission_setup.SETUP_TRIGGER.
+    r"\b(?:check|scan|monitor)\s+(?:my\s+|for\s+)?(?:[a-z][a-z'-]*\s+){0,3}?(?:e-?mails?|mails?|mail|inbox|gmail(?:\.com)?|outlook(?:\.com)?)\b[^.]{0,60}?\bevery\s+(?:\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|(?:hours?|hrs?|minutes?|mins?|days?))\b|"
+    r"\b(?:continuously\s+scan|monitor|moinitor|scan\s+and\s+clean|clean\s+up\s+my|cleanup\s+my|scan\s+my)\s+(?:my\s+)?(?:e-?mails?|mails?|mailbox|inbox)\b|"
     r"\b(?:identify\s+unnecessary\s+emails?|remove\s+unnecessary|detect\s+important\s+emails?|email\s+monitoring)\b|"
     r"\b(?:what\s+did\s+you\s+delete|why\s+did\s+you\s+delete|show\s+me\s+important\s+emails?|emails?\s+i\s+haven'?t\s+replied|what\s+deadlines|today'?s?\s+email\s+summary|pause\s+email|resume\s+email)\b|"
     r"\b(?:what\s+is\s+my\s+(?:e-?mail|mail|account)|which\s+account\s+are\s+you\s+monitoring|are\s+you\s+(?:still\s+)?scanning|is\s+monitoring\s+active|are\s+(?:you|u)\s+deleting)\b|"
@@ -2103,6 +2132,34 @@ def _classify_intent_impl(
             intent=TaskIntent.NEW_BROWSER_TASK,
             confidence=0.9,
             reason="latest-release question needs a live search and the extension is connected",
+        )
+
+    # 9d. Externally verifiable fact question (Stream 4, Phase 2 M2):
+    # "What changed in Python 3.13's asyncio TaskGroup error handling
+    # compared with 3.11, and which docs page proves it?" asks about
+    # the world, not about a concept — it needs retrieved sources, so
+    # it routes to research instead of the conversational sink, where
+    # the model would answer from knowledge with no sources. The bar
+    # is high (version comparison / what-changed / source request /
+    # current event / dated wh-question); general knowledge ("What is
+    # the capital of France?") and explanations do not fire. Placed
+    # after the latest-release browser rule (9c) so a live release
+    # question keeps its browser route when the extension is
+    # connected; the semantic objective agrees (research), so
+    # resolve_dispatch does not fight this either.
+    try:
+        from .semantic_intent import is_fact_question as _is_fact_question
+    except Exception:
+        _is_fact_question = None
+    if _is_fact_question is not None and _is_fact_question(text, context=ctx):
+        return IntentClassification(
+            intent=TaskIntent.RESEARCH_TASK,
+            confidence=0.9,
+            reason="externally verifiable fact question needs sourced research",
+            operation_type=ResearchOperationType.NEW_RESEARCH,
+            is_research=True,
+            research_topic=extract_research_topic(text, context=ctx),
+            deliverable_type=None,
         )
 
     # 10. Web research keywords (search, find, look up, buy on the web)

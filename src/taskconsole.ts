@@ -1,8 +1,9 @@
 import "./styles/taskconsole.css";
 import { escapeHtml, linkify } from "./sanitize";
-import { apiFetch, wsUrl } from "./auth";
+import { apiFetch, wsProtocols, API, wsBase } from "./auth";
 
-const API = "http://localhost:8000";
+// API base comes from ./auth (localStorage privagentApiBase override,
+// default http://localhost:8000).
 
 const input = document.getElementById("taskInput") as HTMLTextAreaElement | null;
 const startBtn = document.getElementById("taskStart") as HTMLButtonElement | null;
@@ -23,6 +24,14 @@ if (summaryEl) summaryEl.hidden = true;
 let currentTaskId: string | null = null;
 let confirmResolve: ((decision: boolean) => void) | null = null;
 let cancelRequested = false;
+
+// Stream D: the /api/task/{id} status shape, shared by the onopen sync
+// below. Kept at module level (not an inline cast) so the onopen body
+// stays a plain statement sequence.
+interface TaskStatusPayload {
+  taskState: string;
+  message: string;
+}
 
 function setState(text: string): void {
   if (stateEl) stateEl.textContent = text;
@@ -214,8 +223,27 @@ cancelBtn?.addEventListener("click", async () => {
 });
 
 function connectEvents(): void {
-  const ws = new WebSocket(wsUrl(`ws://localhost:8000/ws/client`));
+  const ws = new WebSocket(`${wsBase()}/ws/client`, wsProtocols());
   ws.onopen = async () => {
+    // Stream D: synchronize the active task FIRST, before pulling
+    // missed alerts — a missed terminal PROGRESS event must not leave
+    // the console stuck on a finished task, and the task state is the
+    // more important of the two. The payload shape lives in the
+    // module-level TaskStatusPayload interface (not an inline literal)
+    // so this block stays readable.
+    if (currentTaskId) {
+      try {
+        const res = await apiFetch(`${API}/api/task/${currentTaskId}`);
+        if (res.ok) {
+          const t = (await res.json()) as TaskStatusPayload;
+          if (["completed", "failed", "cancelled", "blocked"].includes(t.taskState)) {
+            renderTaskState(t.taskState, t.message);
+            if (startBtn) startBtn.disabled = !input?.value.trim();
+            if (cancelBtn) cancelBtn.hidden = true;
+          }
+        }
+      } catch { /* offline — the next reconnect retries */ }
+    }
     // Stream C (R-04): pull alerts missed while the console was
     // closed, so a watch firing with no frontend open is still seen
     // on reconnect.
@@ -235,19 +263,6 @@ function connectEvents(): void {
         }
       }
     } catch { /* offline — the next reconnect retries */ }
-    if (currentTaskId) {
-      try {
-        const res = await apiFetch(`${API}/api/task/${currentTaskId}`);
-        if (res.ok) {
-          const t = (await res.json()) as { taskState: string; message: string };
-          if (["completed", "failed", "cancelled", "blocked"].includes(t.taskState)) {
-            renderTaskState(t.taskState, t.message);
-            if (startBtn) startBtn.disabled = !input?.value.trim();
-            if (cancelBtn) cancelBtn.hidden = true;
-          }
-        }
-      } catch { /* offline */ }
-    }
   };
   ws.onmessage = ev => {
     try {

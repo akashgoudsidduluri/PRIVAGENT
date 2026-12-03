@@ -462,6 +462,21 @@ def test_orchestrate_schedule_creates_job_with_next_run(database):
     assert job["status"] == "active"
 
 
+def test_orchestrate_schedule_threads_chat_id(database):
+    # Stream D (Stream A §3): orchestrate_schedule must thread its
+    # chat_id onto the job, or the run's completion never posts back
+    # into the originating chat.
+    result = orchestrate_schedule({
+        "raw": "summarise my watches every 30 minutes",
+        "primary_intent": "schedule_task",
+        "entities": {"instruction": "summarise my watches"},
+        "interval_seconds": 1800,
+    }, chat_id="chat-orch", db_path=database)
+    assert result.state == "completed", result.message
+    from app.scheduler import get_job
+    assert get_job(result.job_id, db_path=database)["conversation_id"] == "chat-orch"
+
+
 def test_orchestrate_schedule_once_in_10_minutes_is_one_off_job(database):
     result = orchestrate_schedule({
         "raw": "remind me about the Aurora earbuds in 10 minutes",

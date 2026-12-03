@@ -54,6 +54,18 @@ describe("Relay", () => {
     ]);
   });
 
+  it("passes TAKEOVER sessionId through (Stream D, per-session takeover)", () => {
+    const sock = new FakeSocket();
+    const relay = new Relay();
+    const got: InboundMessage[] = [];
+    relay.onMessage(m => got.push(m));
+    relay.attach(sock as unknown as WebSocket);
+    sock.emit(JSON.stringify({ type: "TAKEOVER_START", taskId: "t1", sessionId: "sess-a" }));
+    expect(got).toEqual([
+      { type: "TAKEOVER_START", taskId: "t1", payload: {}, sessionId: "sess-a" },
+    ]);
+  });
+
   it("drops unknown inbound message types silently", () => {
     const sock = new FakeSocket();
     const relay = new Relay();

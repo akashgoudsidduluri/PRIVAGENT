@@ -359,6 +359,19 @@ def activity():
         for row in conn.execute("SELECT title,summary,detected_at FROM monitoring_events ORDER BY detected_at DESC LIMIT 100"):
             events.append({"type": "monitor", "at": row["detected_at"], "title": row["title"],
                            "detail": row["summary"], "status": "triggered"})
+        # Stream A (Muse-style Today/Updates feed): scheduled-job
+        # notifications live here too — completions, failures, blocks
+        # AND quiet no-change checks (kind scheduled_no_change, status
+        # "quiet": recorded, never toasted). Each row names its
+        # originating chat so the feed shows WHERE the result went.
+        try:
+            for row in conn.execute("SELECT kind,title,summary,created_at,conversation_id"
+                                    " FROM notification_outbox ORDER BY created_at DESC LIMIT 100"):
+                events.append({"type": "scheduled", "at": row["created_at"], "title": row["title"],
+                               "detail": row["summary"], "chat_id": row["conversation_id"],
+                               "status": "quiet" if row["kind"] == "scheduled_no_change" else "notified"})
+        except Exception:
+            pass
     return sorted(events, key=lambda e: (e["at"], e.get("order", 0)), reverse=True)[:100]
 
 
@@ -428,19 +441,26 @@ def privacy_status():
 
     planner = provider_settings.public_state()
     # Task 14: connector configuration status for the Privacy Center.
-    # `configured()` is a local check (credentials present in the
-    # encrypted store) — it makes no network call, unlike
-    # `verify_connection`, which hits the live API. "Configured" here
-    # means credentials exist; liveness is only known when a call is
-    # made, and the router fails honestly when it is not.
+    # `configured()` is presence-only (credentials exist) and a dead
+    # refresh token still counted as configured — the H4 lie. The
+    # Privacy Center now reports the live check: `verify_connection`
+    # (15s cache in oauth.py, so this endpoint does not probe on
+    # every call) plus presence, so `connected` is False with a
+    # reconnect error when the stored token is dead.
     try:
-        from .oauth import oauth_manager
+        from .connectors.oauth import oauth_manager
 
+        _live = oauth_manager.verify_connection("google")
         _connectors = {
-            "google": {"configured": bool(oauth_manager.configured("google"))},
+            "google": {
+                "configured": bool(_live.get("configured")),
+                "connected": bool(_live.get("connected")),
+                "account": _live.get("account"),
+                "error": _live.get("error"),
+            },
         }
     except Exception:
-        _connectors = {"google": {"configured": False}}
+        _connectors = {"google": {"configured": False, "connected": False, "account": None, "error": None}}
     return {"screenshotsAllowed": bool(config.ALLOW_SCREENSHOTS),
             "counters": privacy_counters(), "events": privacy_events(),
             "policy": "Detected credentials and PII are redacted before model input.",

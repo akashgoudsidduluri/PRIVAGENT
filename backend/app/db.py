@@ -32,6 +32,7 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -83,6 +84,136 @@ def _enforce_db_file_permissions(path: str) -> None:
             pass
 
 
+# -- C1: corrupt / non-SQLite file at the DB path must not kill boot ---------
+#
+# ``backend/data/privagent.db`` shipped as the 5-byte word ``dummy``,
+# and ``main.py`` calls ``db.init_db()`` at import time, so the backend
+# died at startup with ``sqlite3.DatabaseError: file is not a database``.
+# Deleting the dummy from the repo was considered and rejected: a fresh
+# checkout — or any non-DB file landing at that path — must not kill
+# boot either. Instead, a file that is not a SQLite database is moved
+# aside (never deleted) and a fresh database is created in its place.
+# A real database is never touched: the header check below only fires
+# on files that cannot be SQLite at all, and the retry path only fires
+# on corruption errors (``file is not a database`` / malformed image),
+# never on transient errors such as ``database is locked``.
+
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+_CORRUPT_DB_MESSAGES = (
+    "file is not a database",
+    "database disk image is malformed",
+    "file is encrypted or is not a database",
+)
+
+
+def _is_corruption_error(exc: Exception) -> bool:
+    """True when a sqlite error means the file itself is not a database."""
+    msg = str(exc).lower()
+    return any(fragment in msg for fragment in _CORRUPT_DB_MESSAGES)
+
+
+def _is_corrupt_db_file(path: str) -> bool:
+    """True when ``path`` exists but cannot be a SQLite database file.
+
+    A missing file (fresh install) and a 0-byte file (SQLite treats it
+    as an empty database) are fine. Any other file must be at least 100
+    bytes (the SQLite header size) and start with the SQLite magic
+    header. Never raises.
+    """
+    if path == ":memory:":
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not os.path.isfile(path) or st.st_size == 0:
+        return False
+    if st.st_size < 100:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def _quarantine_corrupt_db(path: str) -> Optional[str]:
+    """Move a non-SQLite file out of the way so boot can recover.
+
+    The file is renamed — never deleted — next to the original as
+    ``<name>.corrupt-<timestamp>.bak`` (``-wal``/``-shm`` sidecars move
+    with it). Returns the backup path, or None when there was nothing
+    to move or the move failed. The warning names the file and the
+    ``PRIVAGENT_DB_PATH`` setting so the operator can find both.
+    """
+    if path == ":memory:":
+        return None
+    try:
+        if not os.path.isfile(path):
+            return None
+    except OSError:
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    backup = f"{path}.corrupt-{stamp}.bak"
+    suffix = 2
+    while os.path.exists(backup):
+        backup = f"{path}.corrupt-{stamp}-{suffix}.bak"
+        suffix += 1
+    try:
+        os.rename(path, backup)
+        for sidecar in ("-wal", "-shm"):
+            try:
+                os.rename(path + sidecar, backup + sidecar)
+            except OSError:
+                pass
+    except OSError as exc:
+        logger.warning("db: could not move corrupt database file %s aside (%s); boot will fail", path, exc)
+        return None
+    logger.warning(
+        "db: %s is not a valid SQLite database; moved it to %s and creating a fresh database. "
+        "To use a different database file, set PRIVAGENT_DB_PATH (currently %r).",
+        path, backup, os.environ.get("PRIVAGENT_DB_PATH") or "<unset>",
+    )
+    return backup
+
+
+def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+    path = _get_db_path(db_path)
+    # C1: a non-SQLite file at the path is quarantined before sqlite
+    # ever touches it, so init at import time cannot die on it.
+    if _is_corrupt_db_file(path):
+        _quarantine_corrupt_db(path)
+    try:
+        return _open_connection(path)
+    except sqlite3.DatabaseError as exc:
+        # Deeper corruption (valid header, bad pages) only surfaces on
+        # first use. Quarantine and retry once — but only for corruption
+        # errors, never for transient ones (e.g. "database is locked").
+        if not _is_corruption_error(exc):
+            raise
+        if _quarantine_corrupt_db(path) is None:
+            raise
+        return _open_connection(path)
+
+
+def _open_connection(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=10.0, factory=_ClosingConnection)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        _enforce_db_file_permissions(path)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
+
+
 class _ClosingConnection(sqlite3.Connection):
     """A connection that closes when its ``with`` block exits.
 
@@ -102,19 +233,145 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
-def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+# -- Reusable connections for hot write paths --------------------------------
+#
+# Latency (measured 2026-12-03 on this VM): a SQLite commit costs ~0 ms
+# on an already-open connection, but the FIRST commit on a fresh
+# connection costs 25-120 ms — the WAL-header fsync a new writer pays
+# before its first transaction is durable. ``get_connection`` opens a
+# fresh handle per call, so every checkpoint / message / memory write
+# paid that first-commit cost, and the first step of a task looked
+# ~70 ms slower than later steps even with the Fernet key warmed
+# (see test_first_step_phases_are_small_after_a_cold_key).
+#
+# ``cached_connection`` keeps one handle per thread per DB path and
+# reuses it, so the first-commit cost is paid once per thread, not
+# once per write. The handle is a plain ``sqlite3.Connection`` (not
+# ``_ClosingConnection``): ``with conn:`` commits but never closes it.
+# It is thread-local, so no handle is ever shared across threads
+# (``check_same_thread`` stays on). The (device, inode) of the DB file
+# is recorded at open time and re-checked on reuse: if the file was
+# deleted and recreated, the stale handle (which would keep writing
+# to the unlinked inode) is closed and a fresh one opened.
+# Only the checkpoint path uses this today; every other caller keeps
+# the open-use-close behaviour of ``get_connection``.
+_connection_cache = threading.local()
+
+
+def cached_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Return the calling thread's reusable handle for ``db_path``."""
     path = _get_db_path(db_path)
-    conn = sqlite3.connect(path, timeout=10.0, factory=_ClosingConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    _enforce_db_file_permissions(path)
+    cache: dict = getattr(_connection_cache, "by_path", None)
+    if cache is None:
+        cache = _connection_cache.by_path = {}
+    entry = cache.get(path)
+    if entry is not None:
+        conn, ident = entry
+        try:
+            st = os.stat(path)
+            if (st.st_dev, st.st_ino) == ident:
+                return conn
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        del cache[path]
+    # C1: same recovery as get_connection — a cached handle must never
+    # be opened against a non-SQLite file that bypassed init_db.
+    if _is_corrupt_db_file(path):
+        _quarantine_corrupt_db(path)
+    try:
+        conn = _open_cached_connection(path)
+    except sqlite3.DatabaseError as exc:
+        if not _is_corruption_error(exc):
+            raise
+        if _quarantine_corrupt_db(path) is None:
+            raise
+        conn = _open_cached_connection(path)
+    st = os.stat(path)
+    cache[path] = (conn, (st.st_dev, st.st_ino))
     return conn
 
 
+def _open_cached_connection(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=10.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        _enforce_db_file_permissions(path)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
+
+
+def close_cached_connections() -> None:
+    """Close every cached handle for the calling thread (tests/teardown)."""
+    cache = getattr(_connection_cache, "by_path", None)
+    if not cache:
+        return
+    for conn, _ident in list(cache.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    cache.clear()
+
+
+def warm_connection(db_path: Optional[str] = None) -> None:
+    """Warm the calling thread's cached handle, paying its one-time costs now.
+
+    Latency (measured 2026-12-03 on this VM): the first *write* commit
+    on a fresh SQLite handle costs 15-30 ms (up to ~120 ms under disk
+    load) — the WAL-header fsync a new writer pays — while later
+    commits on the same handle cost ~0 ms. An empty transaction does
+    NOT pay it (0.0 ms measured); only a real write does. So this runs
+    one no-net-effect transaction — insert a scratch row, delete it
+    in the same transaction — which writes WAL frames (paying the
+    fsync) and leaves zero rows behind. Best-effort: any failure just
+    means the first real write pays the cost instead. Callers: the
+    loop warm-up (:func:`app.loop_helpers.warm_loop_caches`), so the
+    first step's checkpoint measures the write, not the handle warm-up.
+    """
+    try:
+        init_db(db_path)
+        conn = cached_connection(db_path)
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_preferences (key, value, updated_at) "
+                "VALUES ('__warmup__', '', 0)"
+            )
+            conn.execute("DELETE FROM user_preferences WHERE key = '__warmup__'")
+    except Exception:
+        pass
+
+
 def init_db(db_path: Optional[str] = None) -> None:
-    """Initialize SQLite tables if they do not exist."""
+    """Initialize SQLite tables if they do not exist.
+
+    C1: corruption that only surfaces at ``executescript`` time (valid
+    header, bad pages) quarantines the file and retries once, so the
+    ``db.init_db()`` call at ``main.py`` import time cannot kill boot.
+    """
+    try:
+        _init_db_once(db_path)
+    except sqlite3.DatabaseError as exc:
+        if not _is_corruption_error(exc):
+            raise
+        if _quarantine_corrupt_db(_get_db_path(db_path)) is None:
+            raise
+        _init_db_once(db_path)
+
+
+def _init_db_once(db_path: Optional[str] = None) -> None:
+    """Single attempt at creating the schema (see :func:`init_db`)."""
     with get_connection(db_path) as conn:
         conn.executescript(
             """
@@ -201,6 +458,11 @@ def init_db(db_path: Optional[str] = None) -> None:
                 next_run_at REAL, last_run_at REAL, last_task_id TEXT,
                 allowed_domains TEXT NOT NULL DEFAULT '[]',
                 long_horizon INTEGER NOT NULL DEFAULT 0,
+                -- Stream A: the chat that created the job. A scheduled
+                -- run's completion is posted back into THIS chat only
+                -- (see scheduler._record_run_completion_sync); NULL
+                -- means the origin chat is unknown (pre-migration row).
+                conversation_id TEXT,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL
             );
 
@@ -352,6 +614,11 @@ def init_db(db_path: Optional[str] = None) -> None:
                 subcategory TEXT NOT NULL DEFAULT 'unknown',
                 importance_score REAL NOT NULL DEFAULT 0.0,
                 unnecessary_confidence REAL NOT NULL DEFAULT 0.0,
+                -- M5: 1 when the LLM was attempted and produced no
+                -- usable classification (non-JSON even after the
+                -- JSON-only retry), so the verdict is a capped
+                -- uncertain from the deterministic fallback.
+                classifier_degraded INTEGER NOT NULL DEFAULT 0,
                 reasoning TEXT NOT NULL,
                 deadline TEXT,
                 required_action TEXT,
@@ -416,6 +683,9 @@ def init_db(db_path: Optional[str] = None) -> None:
                 "task_id": "TEXT", "title": "TEXT NOT NULL DEFAULT ''",
                 "diff_data": "TEXT NOT NULL DEFAULT '{}'", "notification_sent": "INTEGER NOT NULL DEFAULT 0",
                 "state_hash": "TEXT NOT NULL DEFAULT ''",
+            },
+            "email_classifications": {
+                "classifier_degraded": "INTEGER NOT NULL DEFAULT 0",
             },
             "messages": {
                 "task_id": "TEXT",
@@ -820,6 +1090,7 @@ def save_task_checkpoint(
     history: list[dict[str, Any]],
     working_memory: dict[str, Any],
     db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> None:
     from .privacy import scrub_persistent, redact_url
     now = time.time()
@@ -828,23 +1099,46 @@ def save_task_checkpoint(
     hist_json = secrets_store.encrypt_text(json.dumps(scrub_persistent(_json_serializable(history))))
     wm_json = secrets_store.encrypt_text(json.dumps(scrub_persistent(_json_serializable(working_memory))))
     last_url = redact_url(last_url)
-    with get_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO task_checkpoints (task_id, conversation_id, session_id, step_index, last_url, history, working_memory, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(task_id) DO UPDATE SET
-                conversation_id = excluded.conversation_id,
-                session_id = excluded.session_id,
-                step_index = excluded.step_index,
-                last_url = excluded.last_url,
-                history = excluded.history,
-                working_memory = excluded.working_memory,
-                updated_at = excluded.updated_at
-            """,
-            (task_id, conversation_id, session_id, step_index, last_url, hist_json, wm_json, now),
-        )
-        conn.commit()
+    # Latency: a caller that writes checkpoints in a loop (the agent
+    # loop, one per step) may pass a reusable handle from
+    # cached_connection() so the first-commit WAL fsync is paid once,
+    # not once per step. ``with conn:`` commits but never closes a
+    # plain connection, so a cached handle survives the block.
+    if conn is None:
+        with get_connection(db_path) as conn:
+            _write_task_checkpoint(conn, task_id, conversation_id, session_id, step_index, last_url, hist_json, wm_json, now)
+    else:
+        with conn:
+            _write_task_checkpoint(conn, task_id, conversation_id, session_id, step_index, last_url, hist_json, wm_json, now)
+
+
+def _write_task_checkpoint(
+    conn: sqlite3.Connection,
+    task_id: str,
+    conversation_id: str,
+    session_id: Optional[str],
+    step_index: int,
+    last_url: str,
+    hist_json: str,
+    wm_json: str,
+    now: float,
+) -> None:
+    """Execute the checkpoint upsert; the caller owns the transaction."""
+    conn.execute(
+        """
+        INSERT INTO task_checkpoints (task_id, conversation_id, session_id, step_index, last_url, history, working_memory, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            session_id = excluded.session_id,
+            step_index = excluded.step_index,
+            last_url = excluded.last_url,
+            history = excluded.history,
+            working_memory = excluded.working_memory,
+            updated_at = excluded.updated_at
+        """,
+        (task_id, conversation_id, session_id, step_index, last_url, hist_json, wm_json, now),
+    )
 
 
 def get_task_checkpoint(task_id: str, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -891,6 +1185,15 @@ def save_task_record(
     """
     init_db(db_path)
     now = time.time()
+    # Stream C: instruction/message are user/chat text and may carry
+    # PII (a pasted card/OTP/phone, an account address). Scrub first,
+    # then Fernet-encrypt at rest — the same pattern messages.content
+    # already uses. get_task_record decrypts on read; legacy plaintext
+    # rows still read through decrypt_text unchanged.
+    from .privacy import scrub_persistent
+
+    instruction = scrub_persistent(instruction or "")
+    message = scrub_persistent(message or "")
     with get_connection(db_path) as conn:
         conn.execute(
             """
@@ -906,7 +1209,8 @@ def save_task_record(
                 intent = excluded.intent,
                 updated_at = excluded.updated_at
             """,
-            (task_id, chat_id, instruction, state, int(steps_done or 0), message or "",
+            (task_id, chat_id, secrets_store.encrypt_text(instruction), state,
+             int(steps_done or 0), secrets_store.encrypt_text(message),
              intent, now, now),
         )
         conn.commit()
@@ -916,7 +1220,15 @@ def get_task_record(task_id: str, db_path: Optional[str] = None) -> Optional[dic
     """Return the durable record for a task, or None when it never ran here."""
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM task_records WHERE task_id = ?", (task_id,)).fetchone()
-    return dict(row) if row else None
+    if row is None:
+        return None
+    d = dict(row)
+    # Stream C: decrypt the Task 2-style encrypted columns (raises on
+    # an undecryptable tagged value, like the other single-row reads;
+    # legacy plaintext rows pass through decrypt_text unchanged).
+    d["instruction"] = secrets_store.decrypt_text(d.get("instruction"))
+    d["message"] = secrets_store.decrypt_text(d.get("message"))
+    return d
 
 
 def get_latest_checkpoint_for_chat(conversation_id: str, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -1347,13 +1659,13 @@ def save_email_classification(record: dict[str, Any], db_path: Optional[str] = N
             INSERT INTO email_classifications (
                 id, mission_id, message_id, thread_id, sender, recipient,
                 subject, snippet, received_at, category, subcategory,
-                importance_score, unnecessary_confidence, reasoning,
+                importance_score, unnecessary_confidence, classifier_degraded, reasoning,
                 deadline, required_action, is_unread, is_replied,
                 action_taken, action_verified, action_timestamp,
                 notified, notification_dismissed, raw_headers_json,
                 created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mission_id, message_id) DO UPDATE SET
                 thread_id = excluded.thread_id,
                 sender = excluded.sender,
@@ -1365,6 +1677,7 @@ def save_email_classification(record: dict[str, Any], db_path: Optional[str] = N
                 subcategory = excluded.subcategory,
                 importance_score = excluded.importance_score,
                 unnecessary_confidence = excluded.unnecessary_confidence,
+                classifier_degraded = excluded.classifier_degraded,
                 reasoning = excluded.reasoning,
                 deadline = excluded.deadline,
                 required_action = excluded.required_action,
@@ -1390,6 +1703,7 @@ def save_email_classification(record: dict[str, Any], db_path: Optional[str] = N
                 record.get("subcategory", "unknown"),
                 float(record.get("importance_score", 0.0)),
                 float(record.get("unnecessary_confidence", 0.0)),
+                int(bool(record.get("classifier_degraded", 0))),
                 secrets_store.encrypt_text(record.get("reasoning", "")),
                 record.get("deadline"), record.get("required_action"),
                 int(bool(record.get("is_unread", 1))),
@@ -1413,6 +1727,9 @@ def _decrypt_email_classification_row(d: dict[str, Any]) -> dict[str, Any]:
     """Decrypt the Task 2-encrypted columns of an email-classification row."""
     for field in ("sender", "recipient", "subject", "snippet", "reasoning"):
         d[field] = secrets_store.decrypt_text(d.get(field))
+    # M5: surface the degraded flag as a bool (absent on rows written
+    # before the column existed — migration backfills 0).
+    d["classifier_degraded"] = bool(d.get("classifier_degraded"))
     try:
         d["raw_headers"] = json.loads(secrets_store.decrypt_text(d.get("raw_headers_json") or "{}") or "{}")
     except Exception:

@@ -1,8 +1,20 @@
-"""Local OAuth authorization state and access tokens; never persisted to SQLite."""
+"""Local OAuth authorization state and access tokens.
+
+Token persistence (M11, verified): access/refresh tokens set via
+``set_tokens`` ARE persisted across restarts — encrypted (Fernet) in
+the secrets store (``backend/data/secrets.enc.json``) by ``_store_set``,
+mirrored into ``os.environ`` for the running process only, and
+re-hydrated at ``OAuthManager`` construction from env first, then the
+store. ``disconnect`` deletes them from both. What was NOT persisted
+was the in-flight ``_pending`` state (below): a restart between
+``start()`` and the provider callback killed the flow. Pending state
+is now persisted too (SQLite, verifier encrypted, 600 s expiry).
+"""
 from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import os
 import secrets
 import time
@@ -10,6 +22,8 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from . import GmailConnector, OutlookConnector, GoogleCalendarConnector, GoogleDriveConnector, SlackConnector, GitHubConnector
 
@@ -93,10 +107,98 @@ def _oauth_credential(provider: str, kind: str) -> str:
     return ""
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+def _validate_redirect_origin(origin: str) -> str:
+    """Validate an OAuth redirect origin: http only, loopback host
+    only, no path/query/fragment, port 1-65535 when present. Returns
+    the normalized origin (no trailing slash). Raises ValueError on
+    anything else — a non-loopback redirect origin must never be
+    accepted, or the authorization code could be sent off-machine.
+    """
+    from urllib.parse import urlsplit
+
+    raw = (origin or "").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if parsed.scheme != "http":
+        raise ValueError("OAuth redirect origin must be http on loopback")
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError("OAuth redirect origin must be the local backend")
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("OAuth redirect origin must have no path, query, or credentials")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("OAuth redirect origin port is out of range") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("OAuth redirect origin port is out of range")
+    return raw
+
+
+def _redirect_origin() -> str:
+    """The origin the backend's OAuth callbacks live on.
+
+    1. ``PRIVAGENT_OAUTH_REDIRECT_ORIGIN`` when set (explicit
+       operator override — the way to run on :8001).
+    2. Otherwise the server's actual port, from ``PRIVAGENT_PORT``
+       / ``PORT`` when the launcher sets it, on loopback; there is no
+       in-process record of the uvicorn ``--port`` flag, so a launcher
+       that picks a non-default port must export one of these (or the
+       override above) — without it the :8000 default applies and the
+       provider will redirect to a port nothing listens on.
+    3. Default ``http://localhost:8000``.
+    """
+    override = os.environ.get("PRIVAGENT_OAUTH_REDIRECT_ORIGIN", "").strip()
+    if override:
+        return _validate_redirect_origin(override)
+    port_raw = (os.environ.get("PRIVAGENT_PORT") or os.environ.get("PORT") or "8000").strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        raise ValueError("OAuth redirect origin port is not a number") from None
+    if not 1 <= port <= 65535:
+        raise ValueError("OAuth redirect origin port is out of range")
+    host = (os.environ.get("PRIVAGENT_HOST") or "localhost").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError("OAuth redirect origin must be the local backend")
+    if host in ("::1", "[::1]"):
+        host = "[::1]"
+    return f"http://{host}:{port}"
+
+
+def _reconnect_error(provider_label: str, err_str: str) -> str:
+    """Map an auth failure to the reconnect instruction (H4).
+
+    A dead refresh token surfaces from the connector as either a 401
+    or a "token refresh did not return a new token" / "authentication
+    failed" error — all three mean the stored token is dead and only
+    a reconnect fixes it, so all three must name reconnect instead of
+    leaking the raw provider error. Non-auth errors pass through.
+    """
+    lowered = (err_str or "").lower()
+    if "401" in lowered or "token refresh" in lowered or "authentication failed" in lowered:
+        return (
+            f"token refresh failed — reconnect {provider_label} in the "
+            "Connectors tab (disconnect, then connect again and choose "
+            "the right account) — never paste a token in chat."
+        )
+    return err_str
+
+
 class OAuthManager:
-    def __init__(self, client: httpx.Client | None = None, auto_hydrate: bool | None = None):
+    def __init__(self, client: httpx.Client | None = None, auto_hydrate: bool | None = None,
+                 pending_db_path: str | None = None):
         self._client = client or httpx.Client(timeout=12, follow_redirects=False, trust_env=False)
         self._pending: dict[str, tuple[float, str, str]] = {}
+        # M11: pending-state persistence. The production manager
+        # (client=None) persists to SQLite so a backend restart
+        # between start() and the provider callback does not kill the
+        # flow; isolated test clients persist only when a db path is
+        # given explicitly, so unit tests stay hermetic.
+        self._pending_db_path = pending_db_path
+        self._pending_persist = pending_db_path is not None or client is None
         self._tokens: dict[str, str] = {}
         self._refresh_tokens: dict[str, str] = {}
         self._verification_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -217,38 +319,55 @@ class OAuthManager:
 
     def _compute_verify_connection(self, provider: str) -> dict[str, Any]:
         is_cfg = self.configured(provider)
+        client_cfg = bool(_oauth_credential(provider, "CLIENT_ID") and _oauth_credential(provider, "CLIENT_SECRET"))
         if provider == "google":
             conn = self.connector("gmail")
             if not conn.configured:
                 # Try refresh if we have a refresh token
                 new_tok = self.refresh_access_token(provider)
                 if not new_tok:
-                    return {"configured": is_cfg, "connected": False, "account": None, "error": "Google is not connected"}
+                    # H4: a refresh token that exists but fails (or no
+                    # usable token at all) is a dead token, not a
+                    # merely-unconfigured provider — say reconnect.
+                    has_refresh = bool(self._refresh_tokens.get(provider))
+                    err = (
+                        _reconnect_error("Google", "token refresh failed")
+                        if has_refresh
+                        else "Google is not connected"
+                    )
+                    return {"configured": is_cfg, "connected": False, "account": None, "error": err,
+                            "client_configured": client_cfg}
                 conn = self.connector("gmail")
             try:
                 prof = conn.get_profile()
                 email = prof.get("emailAddress")
-                return {"configured": True, "connected": True, "account": email, "error": None}
+                return {"configured": True, "connected": True, "account": email, "error": None,
+                        "client_configured": client_cfg}
             except Exception as exc:
-                err_str = str(exc)
-                if "401" in err_str:
-                    err_msg = "Access token expired. Please provide a fresh token or refresh token."
-                else:
-                    err_msg = err_str
-                return {"configured": True, "connected": False, "account": None, "error": err_msg}
+                return {"configured": True, "connected": False, "account": None,
+                        "error": _reconnect_error("Google", str(exc)), "client_configured": client_cfg}
         elif provider == "microsoft":
             conn = self.connector("outlook")
             if not conn.configured:
                 new_tok = self.refresh_access_token(provider)
                 if not new_tok:
-                    return {"configured": is_cfg, "connected": False, "account": None, "error": "Outlook is not connected"}
+                    has_refresh = bool(self._refresh_tokens.get(provider))
+                    err = (
+                        _reconnect_error("Outlook", "token refresh failed")
+                        if has_refresh
+                        else "Outlook is not connected"
+                    )
+                    return {"configured": is_cfg, "connected": False, "account": None, "error": err,
+                            "client_configured": client_cfg}
                 conn = self.connector("outlook")
             try:
                 prof = conn.get_profile()
                 email = prof.get("mail") or prof.get("userPrincipalName")
-                return {"configured": True, "connected": True, "account": email, "error": None}
+                return {"configured": True, "connected": True, "account": email, "error": None,
+                        "client_configured": client_cfg}
             except Exception as exc:
-                return {"configured": True, "connected": False, "account": None, "error": str(exc)}
+                return {"configured": True, "connected": False, "account": None,
+                        "error": _reconnect_error("Outlook", str(exc)), "client_configured": client_cfg}
         else:
             is_connected = bool(self._tokens.get(provider))
             return {
@@ -256,6 +375,7 @@ class OAuthManager:
                 "connected": is_connected,
                 "account": None,
                 "error": None if is_connected else f"{provider.capitalize()} is not connected",
+                "client_configured": client_cfg,
             }
 
     def status(self) -> list[dict]:
@@ -268,23 +388,145 @@ class OAuthManager:
                 "connected": info["connected"],
                 "account": info["account"],
                 "error": info["error"],
+                # D3: whether an OAuth client id/secret is stored, so
+                # the UI can offer a one-click reconnect (start() needs
+                # credentials) instead of forcing the user to re-paste
+                # secrets the backend already holds.
+                "client_configured": info.get("client_configured", False),
             })
         return results
 
+    # -- M11: durable pending OAuth state (SQLite) -------------------
+    # A backend restart (the watchdog restarts it when it dies) used
+    # to kill every pending OAuth flow: _pending was process memory.
+    # The pending row stores the PKCE verifier ENCRYPTED (Fernet, via
+    # the secrets store — the verifier is a credential-equivalent) and
+    # a wall-clock expiry; the random `state` itself is the lookup
+    # key (useless without the provider's authorization code, and
+    # single-use: complete() deletes the row). All persistence is
+    # best-effort: if SQLite is unavailable, start() still succeeds
+    # in memory and complete() works until a restart — never worse
+    # than before.
+
+    _PENDING_TTL_S = 600.0
+
+    def _pending_db(self) -> str | None:
+        if not self._pending_persist:
+            return None
+        if self._pending_db_path:
+            return self._pending_db_path
+        try:
+            from .. import db as _db
+
+            return str(_db.get_default_db_path())
+        except Exception:
+            return None
+
+    def _pending_store(self, state: str, provider: str, verifier: str) -> None:
+        db_path = self._pending_db()
+        if db_path is None:
+            return
+        try:
+            from .. import db as _db
+            from .. import secrets as _secrets
+
+            enc = _secrets.encrypt_text(verifier)
+            _db.init_db(db_path)
+            with _db.get_connection(db_path) as conn:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS oauth_pending_states (
+                        state TEXT PRIMARY KEY,
+                        provider TEXT NOT NULL,
+                        verifier_enc TEXT NOT NULL,
+                        expires_at REAL NOT NULL
+                    )"""
+                )
+                conn.execute(
+                    "DELETE FROM oauth_pending_states WHERE expires_at < ?",
+                    (time.time(),),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO oauth_pending_states"
+                    " (state, provider, verifier_enc, expires_at) VALUES (?, ?, ?, ?)",
+                    (state, provider, enc, time.time() + self._PENDING_TTL_S),
+                )
+                conn.commit()
+        except Exception:
+            logger.warning("OAuth pending-state persistence failed (in-memory only)", exc_info=True)
+
+    def _pending_load(self, state: str) -> tuple[str, str] | None:
+        """Load (provider, verifier) for a state from SQLite, or None.
+
+        Consumes the row on success (single-use); expired rows are
+        deleted and report as missing.
+        """
+        db_path = self._pending_db()
+        if db_path is None:
+            return None
+        try:
+            from .. import db as _db
+            from .. import secrets as _secrets
+
+            with _db.get_connection(db_path) as conn:
+                try:
+                    row = conn.execute(
+                        "SELECT provider, verifier_enc, expires_at"
+                        " FROM oauth_pending_states WHERE state=?",
+                        (state,),
+                    ).fetchone()
+                except Exception:
+                    return None  # table does not exist yet
+                if row is None:
+                    return None
+                conn.execute("DELETE FROM oauth_pending_states WHERE state=?", (state,))
+                conn.commit()
+            if float(row["expires_at"]) < time.time():
+                return None
+            verifier = _secrets.decrypt_text(row["verifier_enc"])
+            if not verifier:
+                return None
+            return (str(row["provider"]), verifier)
+        except Exception:
+            logger.warning("OAuth pending-state load failed", exc_info=True)
+            return None
+
+    def _pending_discard(self, state: str) -> None:
+        db_path = self._pending_db()
+        if db_path is None:
+            return
+        try:
+            from .. import db as _db
+
+            with _db.get_connection(db_path) as conn:
+                conn.execute("DELETE FROM oauth_pending_states WHERE state=?", (state,))
+                conn.commit()
+        except Exception:
+            pass
+
     def _redirect(self, provider: str) -> str:
-        origin = os.environ.get("PRIVAGENT_OAUTH_REDIRECT_ORIGIN", "http://localhost:8000").rstrip("/")
-        if origin not in ("http://localhost:8000", "http://127.0.0.1:8000"):
-            raise ValueError("OAuth redirect origin must be the local backend")
-        return f"{origin}/api/connectors/{provider}/callback"
+        return f"{_redirect_origin()}/api/connectors/{provider}/callback"
 
     def start(self, provider: str) -> str:
         if not self.configured(provider):
             raise ValueError("OAuth client is not configured")
+        # D3: configured() is also True when only a (possibly dead)
+        # refresh token is stored. An authorization URL built without
+        # a client id is rejected by Google, so refuse honestly here
+        # instead of handing the UI a useless URL.
+        if not (_oauth_credential(provider, "CLIENT_ID") and _oauth_credential(provider, "CLIENT_SECRET")):
+            raise ValueError(
+                "OAuth client is not configured — enter the Client ID & Secret "
+                "in the Connectors tab, then connect again (a stored token "
+                "alone cannot start a new authorization)"
+            )
         spec = _PROVIDER[provider]
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
         self._pending[state] = (time.monotonic() + 600, provider, verifier)
         self._pending = {key: value for key, value in self._pending.items() if value[0] > time.monotonic()}
+        # M11: durable copy, so a restart before the callback does not
+        # kill the flow (best-effort — see _pending_store).
+        self._pending_store(state, provider, verifier)
         params = {"client_id": _oauth_credential(provider, "CLIENT_ID"),
                   "redirect_uri": self._redirect(provider), "response_type": "code", "state": state,
                   "scope": spec["scopes"]}
@@ -297,13 +539,26 @@ class OAuthManager:
 
     def complete(self, provider: str, code: str, state: str) -> None:
         pending = self._pending.pop(state, None)
-        if not pending or pending[0] < time.monotonic() or pending[1] != provider or not code:
-            raise PermissionError("OAuth state is invalid or expired")
+        verifier: str | None = None
+        if pending is not None:
+            if pending[0] < time.monotonic() or pending[1] != provider or not code:
+                raise PermissionError("OAuth state is invalid or expired")
+            verifier = pending[2]
+            # M11: consume the durable copy too — the state is single-use.
+            self._pending_discard(state)
+        else:
+            # M11: not in process memory — the backend may have
+            # restarted since start(). Recover the persisted state
+            # (encrypted verifier, 600 s expiry) from SQLite.
+            recovered = self._pending_load(state)
+            if recovered is None or recovered[0] != provider or not code:
+                raise PermissionError("OAuth state is invalid or expired")
+            verifier = recovered[1]
         data = {"client_id": _oauth_credential(provider, "CLIENT_ID"),
                 "client_secret": _oauth_credential(provider, "CLIENT_SECRET"),
                 "code": code, "redirect_uri": self._redirect(provider)}
         if provider in ("google", "microsoft"):
-            data.update({"grant_type": "authorization_code", "code_verifier": pending[2]})
+            data.update({"grant_type": "authorization_code", "code_verifier": verifier})
         response = self._client.post(_PROVIDER[provider]["token"], data=data, headers={"Accept": "application/json"})
         if response.status_code != 200:
             raise RuntimeError(f"OAuth token exchange failed with HTTP {response.status_code}")

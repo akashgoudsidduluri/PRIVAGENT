@@ -62,6 +62,7 @@ from .collector import (
 )
 from .models import (
     DataTable,
+    EvidenceClassification,
     EvidenceItem,
     ResearchKnowledgePackage,
     ResearchSubtopic,
@@ -76,6 +77,9 @@ __all__ = [
     "StepBudget",
     "ResearchRunResult",
     "detect_all_requested_formats",
+    "enforce_claim_source_contract",
+    "format_sourced_answer",
+    "format_sources_section",
     "parse_research_objective",
     "run_http_research_pipeline",
 ]
@@ -193,11 +197,20 @@ class ResearchRunResult:
 
 def detect_all_requested_formats(instruction: str, requested_format: str | None = None,
                                  deliverable_type: str | None = None,
-                                 default: str = "pdf") -> list[str]:
+                                 default: str | None = None) -> list[str]:
     """Every deliverable format named in the instruction (not just the
     first). "Generate a professional PDF report and Excel comparison
     sheet" yields ["pdf", "xlsx"]. Falls back to the router's single
-    requested format / deliverable type, then ["pdf"]."""
+    requested format / deliverable type, then to ``default`` when one
+    is given.
+
+    Stream C: ``default`` is None by default — a bare research ask
+    names no format and must not be assigned one. A pipeline default
+    is what turned misrouted monitoring objectives into rendered
+    files: the format was invented, never requested. Callers that
+    genuinely need a fallback pass it explicitly; the research
+    completion path treats an empty list as "research results only,
+    no artifact" (see ``app.task_types``)."""
     found: list[str] = []
     text = instruction or ""
     for fmt, rx in _FORMAT_RES:
@@ -219,7 +232,7 @@ def detect_all_requested_formats(instruction: str, requested_format: str | None 
             found.append("xlsx")
         elif dt in ("report", "document"):
             found.append("docx")
-    if not found:
+    if not found and default:
         found.append(default)
     return sorted(found, key=_FORMAT_ORDER.index)
 
@@ -293,6 +306,18 @@ def _extract_topic(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _http_get_text(url: str, timeout: float = 20.0) -> str:
+    # Stream 3 (B3/H5): the URL is gated and every redirect hop is
+    # re-validated with the same shared policy as the HTTP leg
+    # (app/url_safety via monitor_check._ValidatingRedirectHandler).
+    # Discovery URLs are constructed from trusted templates, but a
+    # search/API endpoint can 302 anywhere, and the old plain
+    # opener followed redirects unchecked.
+    from ..monitor_check import _ValidatingRedirectHandler, _validate_monitor_url
+    from ..url_safety import safe_url_for_log
+
+    ok, _gate_reason = _validate_monitor_url(url)
+    if not ok:
+        raise ValueError(f"Research fetch refused {safe_url_for_log(url)}: {_gate_reason}")
     # Firefox UA + full Accept headers: the DuckDuckGo HTML endpoint
     # serves its no-results bot page to bare/urllib-style UAs, and
     # returns real results to a browser-like UA (verified 2026-11-27).
@@ -305,7 +330,8 @@ def _http_get_text(url: str, timeout: float = 20.0) -> str:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
     })
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(), _ValidatingRedirectHandler())
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
@@ -573,12 +599,25 @@ def _fetch_pdf_text(url: str) -> tuple[str, str]:
     posture as the monitor fetcher is NOT reproduced here; instead
     the URL comes only from discovery candidates, the download is
     capped at 5 MB, and the extracted text is still harvested and
-    sufficiency-gated like any other page."""
+    sufficiency-gated like any other page.
+
+    Stream 3 (B3/H5): "comes only from discovery" is not a gate —
+    a candidate URL is page-derived data, and a compromised listing
+    could point at a private host or 302 there. The URL is gated
+    and every redirect hop re-validated with the shared policy
+    before any byte is fetched."""
+    from ..monitor_check import _ValidatingRedirectHandler, _validate_monitor_url
+    from ..url_safety import safe_url_for_log
+
+    ok, _gate_reason = _validate_monitor_url(url)
+    if not ok:
+        raise ValueError(f"Research PDF fetch refused {safe_url_for_log(url)}: {_gate_reason}")
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
         "Accept": "application/pdf,*/*;q=0.8",
     })
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(), _ValidatingRedirectHandler())
     with opener.open(req, timeout=60.0) as resp:
         raw = resp.read(5_000_000 + 1)
     if len(raw) > 5_000_000:
@@ -901,6 +940,116 @@ def _build_comparison_table(pkg: ResearchKnowledgePackage, topic: str,
 # Pipeline entry point
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Source-citation contract (Stream 4, B5/M2).
+#
+# A research answer lists its sources with the URLs actually
+# retrieved, and any claim without a source is labelled unverified —
+# never presented as fact. The synthesis itself is model text and
+# may contain a sentence no harvested evidence backs; the contract
+# enforces the checkable part (the package's claims) and stamps the
+# human-readable answer with the retrieved-source list plus the
+# unverified warning, so a reader can trace every claim or see that
+# it cannot be traced.
+# ---------------------------------------------------------------------------
+
+_UNVERIFIED_NOTE = (
+    "Any statement above that is not traceable to a listed source is "
+    "unverified — treat it as unverified, not fact."
+)
+
+
+def _is_retrieved_source_url(url: str) -> bool:
+    """True for a real retrieved http(s) URL — not a memory:// pseudo
+    URL and not an empty string."""
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def enforce_claim_source_contract(
+    pkg: ResearchKnowledgePackage,
+) -> dict[str, Any]:
+    """Downgrade every claim without a retrieved source to UNVERIFIED.
+
+    A claim is sourced only when its ``primary_source_id`` resolves
+    to a source in ``pkg.sources`` whose URL is a retrieved http(s)
+    URL. Anything else — no primary source, an unknown source id, a
+    memory:// pseudo-URL — is relabelled UNVERIFIED in place and its
+    confidence capped at 0.4 (mirroring the model's own validator).
+    Returns a report: total / sourced / unsourced claim ids and how
+    many were downgraded. Pure on the package: safe to unit-test.
+    """
+    sourced: list[str] = []
+    unsourced: list[str] = []
+    downgraded = 0
+    for claim in (pkg.claims or {}).values():
+        src = (pkg.sources or {}).get(claim.primary_source_id or "")
+        ok = src is not None and _is_retrieved_source_url(src.url or "")
+        if ok:
+            sourced.append(claim.claim_id)
+            continue
+        unsourced.append(claim.claim_id)
+        if claim.classification != EvidenceClassification.UNVERIFIED:
+            claim.classification = EvidenceClassification.UNVERIFIED
+            downgraded += 1
+        claim.confidence = min(float(claim.confidence or 0.0), 0.4)
+    return {
+        "total": len(pkg.claims or {}),
+        "sourced": sourced,
+        "unsourced": unsourced,
+        "downgraded": downgraded,
+    }
+
+
+def format_sources_section(
+    pkg: ResearchKnowledgePackage,
+    sources: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    """The "Sources" block for a research answer: one line per URL
+    actually retrieved, deduplicated, plus the unverified note.
+
+    Prefers the pipeline's accepted-sources list when given (it is
+    the fetch record); otherwise lists the package's http(s) sources.
+    Returns "" when nothing was retrieved — the caller then fails
+    honestly instead of printing an empty Sources block.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    entries: list[tuple[str, str]] = []
+    for row in sources or []:
+        url = (row or {}).get("url") or ""
+        if _is_retrieved_source_url(url) and url not in seen:
+            seen.add(url)
+            entries.append(((row or {}).get("title") or url, url))
+    if not entries:
+        for src in sorted((pkg.sources or {}).values(), key=lambda s: s.source_id):
+            if _is_retrieved_source_url(src.url or "") and src.url not in seen:
+                seen.add(src.url)
+                entries.append((src.title or src.url, src.url))
+    if not entries:
+        return ""
+    lines.append("Sources (retrieved):")
+    for title, url in entries:
+        lines.append(f"- {title} — {url}")
+    lines.append(_UNVERIFIED_NOTE)
+    return "\n".join(lines)
+
+
+def format_sourced_answer(result: ResearchRunResult) -> str:
+    """The chat answer for a pipeline run under the citation contract:
+    the synthesis, then the retrieved-sources block. A failed run
+    (no package) renders its honest failure instead — never a
+    sourced-looking answer from nothing.
+    """
+    if result is None or result.pkg is None:
+        return (result.error if result is not None and result.error
+                else "Research failed: no sources were retrieved.")
+    synthesis = (result.pkg.topic.findings_summary or "").strip()
+    section = format_sources_section(result.pkg, result.sources)
+    if section and section not in synthesis:
+        return f"{synthesis}\n\n{section}" if synthesis else section
+    return synthesis
+
+
 def run_http_research_pipeline(
     *,
     task_id: str,
@@ -1108,6 +1257,16 @@ def run_http_research_pipeline(
             + " in the harvested evidence, so those sections report the gap instead of inventing detail."
         )
     pkg.topic.findings_summary = synthesis
+    # Stream 4 (B5/M2): the citation contract runs on every
+    # successful pipeline run, not only when a caller remembers it.
+    # Unsourced claims are relabelled UNVERIFIED in the package, and
+    # the human-readable summary carries the retrieved-source list so
+    # the chat answer is traceable. The contract report rides in the
+    # pipeline metadata for the completion verifier.
+    _contract = enforce_claim_source_contract(pkg)
+    _sources_section = format_sources_section(pkg, sources_ok)
+    if _sources_section:
+        pkg.topic.findings_summary = f"{synthesis}\n\n{_sources_section}"
     timings["synthesis_s"] = round(time.time() - t_synth, 2)
 
     # Comparison table.
@@ -1127,6 +1286,7 @@ def run_http_research_pipeline(
         "synthesis_path": synthesis_path,
         "planner_calls": planner_calls,
         "missing_aspects": missing_aspects,
+        "claim_source_contract": _contract,
         "log": log,
     }
     timings["total_s"] = round(time.time() - t0, 2)
