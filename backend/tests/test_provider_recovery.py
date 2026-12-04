@@ -194,7 +194,11 @@ def test_groq_rpm_tpm_cooldown(monkeypatch):
     with pytest.raises(ProviderUnavailable) as excinfo:
         groq_provider.plan_call("test", _payload(), [])
     assert client.calls == 3
-    assert "Groq quota exhausted" in str(excinfo.value) or "No Gemini key" in str(excinfo.value)
+    # 2.14: the tail no longer mentions Gemini — Groq fails on its own
+    # and the chain owns failover. A blocked Groq reports "Groq call
+    # failed after retries."
+    assert "Groq call failed" in str(excinfo.value)
+    assert "Gemini" not in str(excinfo.value)
 
 
 def test_groq_daily_quota_exhaustion_skips_cascading(monkeypatch):
@@ -459,7 +463,10 @@ async def test_late_results_not_overwriting_failed_or_cancelled_tasks(monkeypatc
 
 @pytest.mark.asyncio
 async def test_fresh_task_submission_after_groq_429(monkeypatch):
-    """After Groq hits 429, a subsequent task cleanly succeeds via fallback."""
+    """2.14 (was: a subsequent task succeeds via the Gemini fallback):
+    after Groq hits 429, task 1 fails fast with ProviderUnavailable and
+    Gemini is never constructed — cross-provider fallback is the chain's
+    job. Once the Groq cooldown is lifted, task 2 succeeds via Groq."""
     groq_mod._GROQ_BLOCKED_UNTIL = 0.0
     groq_client = _Client(_Response(429, (
         '{"error":{"message":"Rate limit reached on requests per minute (RPM). Please try again in 10s."}}'
@@ -468,33 +475,28 @@ async def test_fresh_task_submission_after_groq_429(monkeypatch):
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
 
-    class _GeminiContentResp:
-        def __init__(self, text: str) -> None:
-            self.text = text
+    def _boom(api_key=None, **kw):
+        raise AssertionError("Groq must not construct a Gemini client (2.14)")
 
-    class _GeminiModels:
-        def generate_content(self, **kwargs):
-            return _GeminiContentResp('{"goal": "success from fallback", "steps": []}')
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key, **kw: _GeminiClient())
+    monkeypatch.setattr("google.genai.Client", _boom)
     monkeypatch.setattr(groq_mod.time, "sleep", lambda s: None)
 
-    plan1 = groq_provider.plan_call("task 1", _payload(), [])
-    assert plan1["goal"] == "success from fallback"
+    with pytest.raises(ProviderUnavailable, match="Groq rate limit exceeded"):
+        groq_provider.plan_call("task 1", _payload(), [])
 
-    groq_client_calls_before = groq_client.calls
+    groq_mod._GROQ_BLOCKED_UNTIL = 0.0
+    groq_provider._client = _Client(_Response(200,
+        '{"choices": [{"message": {"content": "{\\"goal\\": \\"recovered task 2\\", \\"steps\\": []}"}}]}'))
     plan2 = groq_provider.plan_call("task 2", _payload(), [])
-    assert plan2["goal"] == "success from fallback"
-    assert groq_client.calls == groq_client_calls_before
+    assert plan2["goal"] == "recovered task 2"
 
 
 @pytest.mark.asyncio
 async def test_fresh_task_submission_after_both_providers_fail(monkeypatch):
-    """When both providers fail, Task 1 fails fast, but Task 2 recovers once unblocked."""
+    """2.14 (was: task 1 fails, task 2 recovers via Gemini): Groq alone
+    fails task 1 fast with ProviderUnavailable and Gemini is never
+    constructed. Once the Groq cooldown is lifted, task 2 recovers via
+    Groq itself."""
     groq_mod._GROQ_BLOCKED_UNTIL = 0.0
     _MODEL_BLOCKED_UNTIL.clear()
 
@@ -505,32 +507,19 @@ async def test_fresh_task_submission_after_both_providers_fail(monkeypatch):
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
 
-    gemini_calls = [0]
+    def _boom(api_key=None, **kw):
+        raise AssertionError("Groq must not construct a Gemini client (2.14)")
 
-    class _GeminiContentResp:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class _GeminiModels:
-        def generate_content(self, **kwargs):
-            gemini_calls[0] += 1
-            if gemini_calls[0] <= 3:
-                raise RuntimeError("429 RESOURCE_EXHAUSTED retry after 5s")
-            return _GeminiContentResp('{"goal": "recovered task 2", "steps": []}')
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key, **kw: _GeminiClient())
+    monkeypatch.setattr("google.genai.Client", _boom)
     monkeypatch.setattr(groq_mod.time, "sleep", lambda s: None)
 
-    with pytest.raises(ProviderUnavailable):
+    with pytest.raises(ProviderUnavailable, match="Groq quota exhausted"):
         groq_provider.plan_call("task 1", _payload(), [])
 
     groq_mod._GROQ_BLOCKED_UNTIL = 0.0
     _MODEL_BLOCKED_UNTIL.clear()
-
+    groq_provider._client = _Client(_Response(200,
+        '{"choices": [{"message": {"content": "{\\"goal\\": \\"recovered task 2\\", \\"steps\\": []}"}}]}'))
     plan2 = groq_provider.plan_call("task 2", _payload(), [])
     assert plan2["goal"] == "recovered task 2"
 
@@ -632,18 +621,11 @@ async def test_simultaneous_groq_and_gemini_quota_exhaustion(monkeypatch):
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
 
-    gemini_calls = [0]
+    # 2.14: Gemini is never constructed — Groq fails on its own.
+    def _boom(api_key=None, **kw):
+        raise AssertionError("Groq must not construct a Gemini client (2.14)")
 
-    class _GeminiModels:
-        def generate_content(self, **kwargs):
-            gemini_calls[0] += 1
-            raise RuntimeError("429 RESOURCE_EXHAUSTED retry in 45s")
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key, **kw: _GeminiClient())
+    monkeypatch.setattr("google.genai.Client", _boom)
     monkeypatch.setattr(groq_mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(gemini_mod.time, "sleep", lambda s: None)
 
@@ -653,7 +635,7 @@ async def test_simultaneous_groq_and_gemini_quota_exhaustion(monkeypatch):
 
     err_str = str(exc_info.value)
     assert "Groq" in err_str
-    assert "Gemini" in err_str
+    assert "Gemini" not in err_str
     assert "exhausted" in err_str or "exceeded" in err_str
 
     # In loop execution: verify loop does NOT hammer providers in long cooldown
@@ -732,7 +714,10 @@ async def test_task_resumes_from_checkpoint_without_repeating_completed_steps():
 
 
 def test_groq_primary_with_gemini_flash_then_flash_lite_fallbacks(monkeypatch):
-    """Groq (primary) falls back to Gemini Flash, then to Gemini Flash-Lite."""
+    """2.14 (was: Groq falls back to Gemini Flash, then Flash-Lite):
+    a Groq 429 now raises ProviderUnavailable and no Gemini model is
+    ever constructed — the Gemini cascade lived inside Groq and is gone
+    with the internal fallback; the chain owns failover."""
     groq_mod._GROQ_BLOCKED_UNTIL = 0.0
     _MODEL_BLOCKED_UNTIL.clear()
 
@@ -742,49 +727,15 @@ def test_groq_primary_with_gemini_flash_then_flash_lite_fallbacks(monkeypatch):
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
 
-    gemini_models_called = []
+    def _boom(api_key=None, **kw):
+        raise AssertionError("Groq must not construct a Gemini client (2.14)")
 
-    class _GeminiModels:
-        def generate_content(self, model, **kwargs):
-            gemini_models_called.append(model)
-            if "3.8" in model or "3.6" in model:
-                # Gemini Flash experiences 503 spike
-                raise RuntimeError("503 UNAVAILABLE: Model is experiencing high demand.")
-            # Flash-Lite succeeds!
-            class _Resp:
-                text = '{"goal": "success from flash-lite", "steps": []}'
-                usage_metadata = type("Usage", (), {
-                    "prompt_token_count": 120,
-                    "candidates_token_count": 25,
-                    "total_token_count": 145,
-                })()
-            return _Resp()
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key, **kw: _GeminiClient())
+    monkeypatch.setattr("google.genai.Client", _boom)
     monkeypatch.setattr(groq_mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(gemini_mod.time, "sleep", lambda s: None)
 
-    plan = groq_provider.plan_call("find specs", _payload(), [])
-    assert plan["goal"] == "success from flash-lite"
-
-    # Confirm fallback sequence:
-    # 1. Groq failed
-    # 2. Gemini Flash (gemini-3.8-flash, then gemini-3.6-flash) failed with 503
-    # 3. Gemini Flash-Lite (gemini-3.5-flash-lite) succeeded!
-    assert "gemini-3.8-flash" in gemini_models_called
-    assert "gemini-3.6-flash" in gemini_models_called
-    assert "gemini-3.5-flash-lite" in gemini_models_called
-
-    # Confirm telemetry
-    assert groq_provider.last_provider.startswith("gemini")
-    assert groq_provider.last_model == "gemini-3.5-flash-lite"
-    assert groq_provider.last_status == 200
-    assert groq_provider.last_usage["total_tokens"] == 145
-    assert "Flash" in (groq_provider.fallback_reason or "")
+    with pytest.raises(ProviderUnavailable, match="Groq rate limit exceeded"):
+        groq_provider.plan_call("find specs", _payload(), [])
 
 
 def test_deterministic_plan_avoids_llm_calls():

@@ -598,6 +598,14 @@ def test_price_check_end_to_end_returns_price_in_chat(tmp_path, monkeypatch, fix
 def test_memory_fast_path_site_completes_with_zero_planner_calls(tmp_path, monkeypatch):
     """FIXTURE (seeded memory store): 'LeetCode' completes from memory
     — route via agent_memory, 0 planner calls, answer names the site."""
+    # S5-F09: seed a tmp store and point the memory module at it, so
+    # this test never reads ambient backend/data/agent_memory.json
+    # (absent in a clean checkout, which used to fail it).
+    from app import agent_memory
+
+    store_path = tmp_path / "agent_memory.json"
+    agent_memory.seed_store(store_path)
+    monkeypatch.setattr(agent_memory, "default_store_path", lambda: store_path)
     record, n, _db, _chat = _run_task_sync(
         "LeetCode", tmp_path, monkeypatch, _done_planner)
     assert record.state == "completed"
@@ -615,7 +623,14 @@ def test_memory_fast_path_topic_renders_diagram_artifact(tmp_path, monkeypatch):
     import shutil
     from pathlib import Path
 
-    from app import db
+    from app import agent_memory, db
+
+    # S5-F09: seed a tmp store and point the memory module at it, so
+    # this test never reads ambient backend/data/agent_memory.json
+    # (absent in a clean checkout, which used to fail it).
+    store_path = tmp_path / "agent_memory.json"
+    agent_memory.seed_store(store_path)
+    monkeypatch.setattr(agent_memory, "default_store_path", lambda: store_path)
 
     record, n, temp_db, chat_id = _run_task_sync(
         "explain recursion with a diagram", tmp_path, monkeypatch, _done_planner)

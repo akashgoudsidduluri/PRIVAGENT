@@ -22,6 +22,7 @@ from app.allowlist import (
 from app.contracts import BrowserObservation, InteractiveElement
 from app.planner import build_prompt, plan_from_observation
 from app.privacy import classify_and_redact
+from app.providers.errors import ProviderUnavailable
 from app.providers.groq import GroqProvider
 from app.providers.mock import MockProvider
 from app.providers.openai_compatible import OpenAICompatibleProvider
@@ -135,9 +136,11 @@ def test_openai_compatible_provider_allows_loopback_rejects_remote_unlisted():
     OpenAICompatibleProvider(api_key="k", base_url="http://127.0.0.1:8787/v1")
     # The egress gate fires at call time (_completion), before any request
     # is sent — construction stays free so tests can use a mock host.
+    # 2.8 (P1-14/S4-12): the gate now raises ProviderUnavailable, not
+    # ValueError, so the failover chain treats it as a failover error.
     remote = OpenAICompatibleProvider(api_key="k", base_url="https://gateway.example.com/v1",
                                       model="m")
-    with pytest.raises(ValueError, match="egress allow-list"):
+    with pytest.raises(ProviderUnavailable, match="egress allow-list"):
         remote._completion({"model": "m", "messages": []}, "test")
 
 
@@ -417,7 +420,9 @@ def test_chat_stream_enforces_egress_gate(monkeypatch):
         model="deepseek-v4.1-flash",
         transport=httpx.MockTransport(_handler),
     )
-    with pytest.raises(ValueError, match="egress allow-list"):
+    # 2.8 (P1-14/S4-12): the gate now raises ProviderUnavailable, not
+    # ValueError, so the failover chain treats it as a failover error.
+    with pytest.raises(ProviderUnavailable, match="egress allow-list"):
         list(provider.chat_stream("hello"))
     assert calls == [], "no request — and no API key — may reach an unlisted host"
 

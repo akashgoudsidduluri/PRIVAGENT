@@ -438,8 +438,24 @@ def test_false_completion_guard_rejects_sourceless_research(tmp_path):
 def test_false_completion_guard_accepts_verified_research(tmp_path):
     from app.completion_verifier import verify_task_completion
 
+    # Phase 2.17 (S3-F5): DELIBERATE test update — this test previously
+    # used a fake PDF (b"%PDF-1.4 fake but non-empty") and asserted it
+    # verified, pinning the exact bug Stage 4 read-back fixes. A real
+    # PDF is now built with reportlab: >=200 chars of text citing a
+    # package source domain.
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
     artifact = tmp_path / "report.pdf"
-    artifact.write_bytes(b"%PDF-1.4 fake but non-empty")
+    pdf = canvas.Canvas(str(artifact), pagesize=letter)
+    pdf.drawString(72, 750, "Transformer architecture research findings.")
+    pdf.drawString(72, 735, "Self-attention scales quadratically with sequence length,")
+    pdf.drawString(72, 720, "and cross-attention connects encoder and decoder")
+    pdf.drawString(72, 705, "representations in the original design. Sources examined")
+    pdf.drawString(72, 690, "include arxiv.org, with evidence traced to the cited")
+    pdf.drawString(72, 675, "papers for every claim in this report.")
+    pdf.showPage()
+    pdf.save()
     result = verify_task_completion(
         "search for transformer architecture papers, extract the key findings and give me a PDF report",
         "completed",

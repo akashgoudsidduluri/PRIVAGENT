@@ -257,7 +257,12 @@ def test_egress_rejection_not_swallowed_and_key_never_logged(monkeypatch, caplog
     )
     chain = FallbackProviderChain([p])
     with caplog.at_level(logging.INFO, logger="privagent.providers"):
-        with pytest.raises(ValueError, match="egress allow-list"):
+        # 2.8 (P1-14/S4-12): the egress rejection is now a
+        # ProviderUnavailable failover error, not a hard ValueError —
+        # a single-provider chain reports "all providers failed" with
+        # the egress reason kept in the message, and the key is still
+        # never sent or logged.
+        with pytest.raises(ProviderUnavailable, match="egress allow-list"):
             chain.chat_call("hi")
     assert "hms-super-secret-token" not in caplog.text
 

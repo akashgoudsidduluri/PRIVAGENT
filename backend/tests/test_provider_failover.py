@@ -170,102 +170,66 @@ def test_extract_json_from_text_variants():
         extract_json_from_text('["not", "a", "dict"]')
 
 
-def test_groq_quota_exhaustion_falls_back_to_gemini_valid_markdown(monkeypatch):
-    """Groq daily 429 fails over to Gemini, which returns valid JSON wrapped in Markdown fences."""
+def _no_gemini_client(monkeypatch):
+    """2.14: fail loudly if Groq ever constructs a Gemini client again —
+    the internal Gemini fallback is removed; the chain owns failover."""
+    def _boom(api_key=None, **kwargs):
+        raise AssertionError("Groq must not construct a Gemini client (2.14)")
+    monkeypatch.setattr("google.genai.Client", _boom)
+
+
+def test_groq_quota_exhaustion_raises_without_internal_gemini_fallback(monkeypatch):
+    """2.14 (was: falls back to Gemini): a Groq daily 429 now raises
+    ProviderUnavailable with the quota hint and never touches Gemini —
+    the FallbackProviderChain owns failover to the next provider."""
     groq_client = _Client(_Response(429, (
         '{"error":{"message":"Rate limit reached on tokens per day (TPD). Please try again in 15m."}}'
     )))
     groq_provider = GroqProvider(api_key="groq-dummy")
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
+    _no_gemini_client(monkeypatch)
 
-    class _GeminiContentResp:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class _GeminiModels:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def generate_content(self, **kwargs):
-            self.calls += 1
-            return _GeminiContentResp(
-                "Sure! Here is the plan:\n```json\n"
-                '{"goal": "search product", "steps": []}\n'
-                "```\nGood luck!"
-            )
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    fake_gemini = _GeminiClient()
-    monkeypatch.setattr("google.genai.Client", lambda api_key: fake_gemini)
-
-    raw_plan = groq_provider.plan_call("search product", _payload(), [])
-    assert raw_plan["goal"] == "search product"
-    assert groq_provider.last_provider.startswith("gemini:")
-
-    # Validate that _validate_plan accepts this fallback plan
-    plan = _validate_plan(raw_plan, payload=_payload(), instruction="search product")
-    assert plan.goal == "search product"
-
-
-def test_groq_quota_exhaustion_gemini_returns_malformed_json_raises_value_error(monkeypatch):
-    """When Gemini fallback returns non-JSON, it must raise ValueError (PLAN_INVALID), NOT ProviderUnavailable."""
-    groq_client = _Client(_Response(429, (
-        '{"error":{"message":"Rate limit reached on tokens per day (TPD). Please try again in 15m."}}'
-    )))
-    groq_provider = GroqProvider(api_key="groq-dummy")
-    monkeypatch.setattr(groq_provider, "_client", groq_client)
-    monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
-
-    class _GeminiContentResp:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class _GeminiModels:
-        def generate_content(self, **kwargs):
-            return _GeminiContentResp("I apologize, but I cannot generate a valid plan for this page.")
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key: _GeminiClient())
-
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(ProviderUnavailable) as excinfo:
         groq_provider.plan_call("search product", _payload(), [])
+    assert "Groq quota exhausted" in str(excinfo.value)
 
-    assert "PLAN_INVALID" in str(excinfo.value)
-    assert not issubclass(excinfo.type, ProviderUnavailable)
+
+def test_groq_quota_exhaustion_with_gemini_key_still_raises(monkeypatch):
+    """2.14 (was: Gemini fallback returning non-JSON raised PLAN_INVALID):
+    even with a Gemini key configured, a Groq daily 429 raises
+    ProviderUnavailable and Gemini is never constructed."""
+    groq_client = _Client(_Response(429, (
+        '{"error":{"message":"Rate limit reached on tokens per day (TPD). Please try again in 15m."}}'
+    )))
+    groq_provider = GroqProvider(api_key="groq-dummy")
+    monkeypatch.setattr(groq_provider, "_client", groq_client)
+    monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
+    _no_gemini_client(monkeypatch)
+
+    with pytest.raises(ProviderUnavailable) as excinfo:
+        groq_provider.plan_call("search product", _payload(), [])
+    assert "Groq quota exhausted" in str(excinfo.value)
 
 
 def test_complete_provider_exhaustion_raises_provider_unavailable(monkeypatch):
-    """When both Groq and Gemini fail (quota/outage), raise ProviderUnavailable stating both failed."""
+    """2.14 (was: both Groq and Gemini fail): Groq alone exhausts and
+    raises ProviderUnavailable with the quota hint — there is no
+    internal Gemini leg left to fail."""
     groq_client = _Client(_Response(429, (
         '{"error":{"message":"Rate limit reached on tokens per day (TPD). Please try again in 25m."}}'
     )))
     groq_provider = GroqProvider(api_key="groq-dummy")
     monkeypatch.setattr(groq_provider, "_client", groq_client)
     monkeypatch.setattr(groq_mod.config, "GEMINI_API_KEY", "gemini-dummy")
-
-    class _GeminiModels:
-        def generate_content(self, **kwargs):
-            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded retry in 10m")
-
-    class _GeminiClient:
-        def __init__(self) -> None:
-            self.models = _GeminiModels()
-
-    monkeypatch.setattr("google.genai.Client", lambda api_key: _GeminiClient())
+    _no_gemini_client(monkeypatch)
 
     with pytest.raises(ProviderUnavailable) as excinfo:
         groq_provider.plan_call("test", _payload(), [])
 
     err_msg = str(excinfo.value)
     assert "Groq quota exhausted" in err_msg
-    assert "Gemini fallback also failed" in err_msg
+    assert "Gemini fallback" not in err_msg
 
 
 def test_gemini_continues_to_next_fallback_model_on_malformed_json(monkeypatch):

@@ -409,8 +409,27 @@ def test_verifier_rejects_missing_artifact_when_requested():
 def test_verifier_accepts_valid_multisource_research_with_artifact():
     """When multiple independent sources, claims with evidence, and non-empty artifact exist, passes."""
     with tempfile.TemporaryDirectory() as tmpdir:
+        # Phase 2.17 (S3-F5): DELIBERATE test update — this test
+        # previously used a junk DOCX (b"PK\\x03\\x04" + null bytes)
+        # and asserted it verified, which pinned the exact bug Stage 4
+        # read-back fixes. A real DOCX is now built with python-docx:
+        # >=200 chars of text citing a package source domain.
+        from docx import Document
+
         dummy_docx = Path(tmpdir) / "report.docx"
-        dummy_docx.write_bytes(b"PK\x03\x04" + b"\x00" * 200)  # Non-empty file
+        doc = Document()
+        doc.add_paragraph(
+            "Transformer architecture research findings. Self-attention scales "
+            "quadratically with sequence length, and cross-attention connects "
+            "encoder and decoder representations in the original design. "
+            "Sources examined include arxiv.org and nature.com, with evidence "
+            "traced to the cited papers for every claim in this report."
+        )
+        doc.add_paragraph(
+            "The analysis compares independent sources and records the "
+            "verification trail for each finding presented here."
+        )
+        doc.save(str(dummy_docx))
 
         instruction = "Research transformer architecture and compare information from multiple credible sources. Generate DOCX."
         mem = {
@@ -458,3 +477,99 @@ def test_verifier_fails_closed_on_execution_failure():
     )
     assert res.state == "failed"
     assert res.is_verified is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.17 (S3-F5): Stage 4 read-back is enforced
+# ---------------------------------------------------------------------------
+
+def _readback_mem(tmpdir: str, filename: str, payload: bytes) -> dict:
+    """Working memory for a valid two-source research turn whose only
+    artifact is the given file bytes."""
+    from pathlib import Path
+
+    path = Path(tmpdir) / filename
+    path.write_bytes(payload)
+    return {
+        "is_research": True,
+        "requested_format": "docx" if filename.endswith(".docx") else "pdf",
+        "research_knowledge_package": {
+            "sources": {
+                "src_01": {"url": "https://arxiv.org/abs/1706.03762", "domain": "arxiv.org", "reliability_score": 0.99},
+                "src_02": {"url": "https://www.nature.com/articles/s41586-024-07542-8", "domain": "nature.com", "reliability_score": 0.98},
+            },
+            "claims": {
+                "c_01": {"statement": "Self attention formulation", "evidence_item_ids": ["ev_01"]},
+                "c_02": {"statement": "Transformer cross-attention", "evidence_item_ids": ["ev_02"]},
+            },
+            "evidence": {
+                "ev_01": {"snippet": "Vaswani et al. 2017"},
+                "ev_02": {"snippet": "Nature analysis"},
+            },
+        },
+        "artifacts": [{
+            "filename": filename,
+            "filepath": str(path),
+            "file_size_bytes": path.stat().st_size,
+        }],
+    }
+
+
+def test_verifier_rejects_junk_docx_on_readback():
+    """The S3-F5 case: a non-empty but unreadable DOCX (junk bytes)
+    must fail Stage 4 read-back, not verify as a valid deliverable."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        mem = _readback_mem(tmpdir, "report.docx", b"PK\x03\x04" + b"\x00" * 200)
+        res = verify_task_completion(
+            instruction="Research transformer architecture and compare information from multiple credible sources. Generate DOCX.",
+            candidate_state="completed",
+            message="Research completed across multiple sources with report generated.",
+            working_memory=mem,
+        )
+        assert res.state == "failed"
+        assert res.is_verified is False
+        assert "failed read-back" in res.message or "failed read-back" in res.reason
+
+
+def test_verifier_rejects_junk_pdf_on_readback():
+    """The audit's verbatim example: a 500-byte junk file must not
+    pass as a valid PDF."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        mem = _readback_mem(tmpdir, "report.pdf", b"%PDF-junk" + b"\x00" * 500)
+        res = verify_task_completion(
+            instruction="Research transformer architecture and compare information from multiple credible sources. Generate PDF.",
+            candidate_state="completed",
+            message="Research completed across multiple sources with report generated.",
+            working_memory=mem,
+        )
+        assert res.state == "failed"
+        assert res.is_verified is False
+        assert "failed read-back" in res.message or "failed read-back" in res.reason
+
+
+def test_verifier_accepts_real_docx_on_readback():
+    """A real DOCX with >=200 chars citing a package source domain
+    passes the read-back gate and verifies."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        from docx import Document
+        from pathlib import Path
+
+        path = Path(tmpdir) / "report.docx"
+        doc = Document()
+        doc.add_paragraph(
+            "Transformer architecture research findings. Self-attention scales "
+            "quadratically with sequence length, and cross-attention connects "
+            "encoder and decoder representations in the original design. "
+            "Sources examined include arxiv.org and nature.com, with evidence "
+            "traced to the cited papers for every claim in this report."
+        )
+        doc.save(str(path))
+        mem = _readback_mem(tmpdir, "report.docx", path.read_bytes())
+        res = verify_task_completion(
+            instruction="Research transformer architecture and compare information from multiple credible sources. Generate DOCX.",
+            candidate_state="completed",
+            message="Research completed across multiple sources with report generated.",
+            working_memory=mem,
+        )
+        assert res.state == "completed"
+        assert res.is_verified is True

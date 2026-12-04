@@ -42,8 +42,13 @@ ESCAPERS = {"escapeHtml", "safe", "linkify", "renderMarkdown",
 # Calls that escape their data arguments internally (see their
 # definitions: controlViews.ts `tag`/`button`; sanitize.ts
 # `artifactUrl` builds from encoded parts; taskconsole.ts /
-# agentApp.ts `actionIcon` returns one constant emoji).
-TRUSTED_BUILDERS = {"tag", "button", "artifactUrl", "actionIcon"}
+# agentApp.ts `actionIcon` returns one constant emoji;
+# controlViews.ts `artifactCard` escapes every interpolated value
+# with `safe()` — title, summary, status, version, chat label,
+# task id, artifact id, preview/download URLs (built via
+# `artifactUrl` + encodeURIComponent) — or with `tag()`, which
+# escapes internally; verified by reading its definition).
+TRUSTED_BUILDERS = {"tag", "button", "artifactUrl", "actionIcon", "artifactCard"}
 # Passthrough builders: their return is safe only if every argument is.
 PASSTHROUGH_BUILDERS = {"card", "empty"}
 # Identifiers whose values are constants / numbers / already-safe HTML,
@@ -77,6 +82,12 @@ SAFE_IDENTIFIERS: dict[str, set[str]] = {
         # value is a boolean-derived constant ('Configured' /
         # 'Not connected') — no user or API data reaches it.
         "connectorsCard",
+        # 3.5 O6 versions list: every dynamic value passes through
+        # safe() (filename, date, artifact id, preview/download URLs
+        # built via artifactUrl + encodeURIComponent) or tag()
+        # (version/status chips, which escape internally) — no raw
+        # API text reaches the markup.
+        "versionsHtml",
         # Stream A scheduled-tasks card (Overview): every dynamic
         # value in `jobRows` passes through safe() (frequency, next
         # run, chat title, objective/instruction, last summary, job

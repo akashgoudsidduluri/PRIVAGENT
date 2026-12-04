@@ -294,7 +294,12 @@ async def test_export_request_with_no_package_in_chat(tmp_path):
 
         await run_task(task_id)
 
-        assert record.state == "completed"
+        # Phase 2.3 (S3-F2): DELIBERATE test update — this test
+        # previously pinned `completed` for a turn that produced no
+        # outcome. An export with no package to export is a missing
+        # precondition, so the honest state is `blocked`. The message
+        # text is unchanged.
+        assert record.state == "blocked"
         assert "No prior research findings or package found" in record.message
         # Verify 0 artifacts were generated
         arts = db.list_task_artifacts(task_id, db_path=temp_db)
@@ -540,3 +545,119 @@ def test_reformat_pages_and_images_followup_routing(tmp_path):
     assert len(loaded_pkg.sources) == 2
     assert "Transformer Architecture" in loaded_pkg.topic.title
 
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.3 (S3-F2/S3-F3): non-outcomes are never "completed"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ambiguous_export_is_blocked_not_completed(tmp_path):
+    """Ambiguous export (two packages, generic 'generate a pdf') asks a
+    clarification question and records `blocked`, not `completed`."""
+    from app.agentLoop import run_task, real_hub
+
+    temp_db = str(tmp_path / "test_ambig_blocked.db")
+    db.init_db(db_path=temp_db)
+
+    chat = db.create_chat(title="Two Packages Chat", db_path=temp_db)
+    chat_id = chat["id"]
+    db.save_research_package(_build_test_package("pkg_battery_01", "Solid-State Batteries").to_dict(), chat_id, "task_01", status="completed", db_path=temp_db)
+    db.save_research_package(_build_test_package("pkg_transformer_02", "Transformer Architecture").to_dict(), chat_id, "task_02", status="completed", db_path=temp_db)
+
+    task_id = "task_ambig_export"
+    record = TaskRecord(
+        task_id=task_id,
+        instruction="generate a pdf",
+        state="created",
+        chat_id=chat_id,
+    )
+    real_hub.tasks[task_id] = record
+
+    original_get_conn = db.get_connection
+    original_init_db = db.init_db
+    try:
+        db.init_db = lambda *args, **kwargs: None
+        db.get_connection = lambda p=None: original_get_conn(temp_db)
+
+        await run_task(task_id)
+
+        assert record.state == "blocked"
+        assert "Solid-State Batteries" in record.message
+        assert "Transformer Architecture" in record.message
+        arts = db.list_task_artifacts(task_id, db_path=temp_db)
+        assert len(arts) == 0
+    finally:
+        db.get_connection = original_get_conn
+        db.init_db = original_init_db
+
+
+@pytest.mark.asyncio
+async def test_resume_with_no_mission_is_blocked_not_completed(tmp_path):
+    """'continue' in a fresh chat with no mission records `blocked`."""
+    from app.agentLoop import run_task, real_hub
+
+    temp_db = str(tmp_path / "test_resume_none.db")
+    db.init_db(db_path=temp_db)
+
+    chat = db.create_chat(title="Fresh Chat", db_path=temp_db)
+    chat_id = chat["id"]
+
+    task_id = "task_resume_none"
+    record = TaskRecord(
+        task_id=task_id,
+        instruction="continue",
+        state="created",
+        chat_id=chat_id,
+    )
+    real_hub.tasks[task_id] = record
+
+    original_get_conn = db.get_connection
+    original_init_db = db.init_db
+    try:
+        db.init_db = lambda *args, **kwargs: None
+        db.get_connection = lambda p=None: original_get_conn(temp_db)
+
+        await run_task(task_id)
+
+        assert record.state == "blocked"
+        assert "no active or paused mission to continue" in record.message
+    finally:
+        db.get_connection = original_get_conn
+        db.init_db = original_init_db
+
+
+@pytest.mark.asyncio
+async def test_job_discovery_without_resume_is_blocked_not_completed(tmp_path):
+    """Job discovery with no attached resume: the handler reports that
+    nothing was searched, so the turn records `blocked`, not `completed`."""
+    from app.agentLoop import run_task, real_hub
+
+    temp_db = str(tmp_path / "test_jobdisc_noresume.db")
+    db.init_db(db_path=temp_db)
+
+    chat = db.create_chat(title="Jobs Chat", db_path=temp_db)
+    chat_id = chat["id"]
+
+    task_id = "task_jobdisc_noresume"
+    record = TaskRecord(
+        task_id=task_id,
+        instruction="Analyze this resume, find suitable software engineering internships in Hyderabad, rank the best matches, and generate an Excel spreadsheet with application links.",
+        state="created",
+        chat_id=chat_id,
+    )
+    real_hub.tasks[task_id] = record
+
+    original_get_conn = db.get_connection
+    original_init_db = db.init_db
+    try:
+        db.init_db = lambda *args, **kwargs: None
+        db.get_connection = lambda p=None: original_get_conn(temp_db)
+
+        await run_task(task_id)
+
+        assert record.state == "blocked"
+        assert "Nothing was searched" in record.message
+    finally:
+        db.get_connection = original_get_conn
+        db.init_db = original_init_db

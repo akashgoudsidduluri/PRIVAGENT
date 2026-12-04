@@ -219,15 +219,23 @@ def test_trash_nothing_found_trashes_nothing():
 
 
 def test_answer_is_scrubbed():
-    """A credential inside an email snippet must not reach the operator
+    """A credential inside an email body must not reach the operator
     verbatim — the runner scrubs answers before returning them."""
     conn = FakeConnector()
 
-    def _leaky(query, limit=10):
-        return [{"from": "X <x@example.com>", "subject": "Keys",
-                 "snippet": "my password is hunter2 for the account", "thread_id": "t1"}]
+    def _leaky(message_id, format="full"):
+        # 2.16: the search answer now reads the full body, so the leak
+        # must come through the body, not the old metadata snippet.
+        import base64
+        body = base64.urlsafe_b64encode(
+            b"my password is hunter2 for the account").decode()
+        return {"payload": {"headers": [
+            {"name": "From", "value": "X <x@example.com>"},
+            {"name": "Subject", "value": "Keys"},
+        ], "parts": [{"mimeType": "text/plain", "body": {"data": body}}]},
+            "snippet": "my password is hunter2 for the account"}
 
-    conn.summarize_messages = _leaky
+    conn.get_message = _leaky
     out = _run(_route("gmail", "search", query="Keys"), FakeOAuth({"gmail": conn}))
     assert out.ok is True
     assert "hunter2" not in out.message
@@ -236,10 +244,12 @@ def test_answer_is_scrubbed():
 def test_connector_api_failure_is_honest():
     conn = FakeConnector()
 
-    def _boom(query, limit=10):
+    # 2.16: the search answer now lists via list_messages (full fetch),
+    # not summarize_messages — a failure there must still fail honestly.
+    def _boom(query="", limit=10):
         raise RuntimeError("quota exceeded")
 
-    conn.summarize_messages = _boom
+    conn.list_messages = _boom
     out = _run(_route("gmail", "search", query="x"), FakeOAuth({"gmail": conn}))
     assert out.ok is False
     assert "Gmail API call failed" in out.message

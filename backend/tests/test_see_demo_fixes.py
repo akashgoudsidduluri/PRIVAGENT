@@ -99,3 +99,91 @@ def test_python_org_prompt_is_not_a_browser_task():
     assert detect_schedule_intent(
         "Every morning at 9 AM IST, check the title of https://www.python.org and save the result."
     ) is not None
+
+
+# --- Stream B emergency patch (2026-12-04): title checks -----------
+
+def test_strip_schedule_clause_consumes_trailing_timezone():
+    """Day-part times must not leave an "IST"/"UTC" residue in the
+    stored display name (S7-1)."""
+    from app.objective import _strip_schedule_clause
+
+    assert _strip_schedule_clause(
+        "Every morning at 9 AM IST, check the title of https://www.python.org and save the result."
+    ) == "check the title of https://www.python.org and save the result"
+    assert _strip_schedule_clause(
+        "check the title every evening at 7 UTC"
+    ) == "check the title"
+    assert _strip_schedule_clause(
+        "every morning IST, check the headlines"
+    ) == "check the headlines"
+
+
+def test_build_observation_copies_page_title():
+    """The parser's page_title must survive into the observation
+    (S7-2) instead of being discarded."""
+    from app.task_types import build_observation
+
+    obs = build_observation(
+        None,
+        {"text": "Welcome to Python.org",
+         "page_title": "Welcome to Python.org",
+         "url": "https://www.python.org"},
+    )
+    assert obs.page_title == "Welcome to Python.org"
+    assert obs.to_dict()["page_title"] == "Welcome to Python.org"
+
+
+def test_observe_job_answers_with_website_title(monkeypatch):
+    """Title-kind observation job answers with the page title
+    (S7-3): "Website title: {page_title}"."""
+    import asyncio
+
+    from app import scheduler
+
+    def fake_fetch(url):
+        return {"text": "Welcome to Python.org",
+                "page_title": "Welcome to Python.org",
+                "url": url}
+
+    monkeypatch.setattr(
+        "app.monitor_check.fetch_observation_with_browser_fallback",
+        fake_fetch)
+    job = {
+        "id": "job-title",
+        "instruction": "check the title of https://www.python.org and save the result.",
+        "objective": "Every morning at 9 AM IST, check the title of "
+                     "https://www.python.org and save the result.",
+        "task_type": "observation",
+    }
+    obs, answer, ok = asyncio.run(scheduler._observe_job(job))
+    assert ok is True
+    assert answer == "Website title: Welcome to Python.org"
+    assert obs.page_title == "Welcome to Python.org"
+
+
+def test_short_notification_title_check():
+    """Python.org job notifies as "Python.org — Daily title check /
+    Website title: Welcome to Python.org" (no mangled schedule
+    wording, no truncated prose)."""
+    from types import SimpleNamespace
+
+    from app.scheduler import build_short_notification
+
+    job = {
+        "objective": "Every morning at 9 AM IST, check the title of "
+                     "https://www.python.org and save the result.",
+        "instruction": "check the title of https://www.python.org "
+                       "and save the result.",
+        "schedule": "daily 09:00",
+        "schedule_kind": "cron",
+    }
+    record = SimpleNamespace(
+        message="Website title: Welcome to Python.org",
+        last_observation={"page_title": "Welcome to Python.org"},
+    )
+    text = build_short_notification(job, "completed", record, [])
+    assert text == (
+        "🔔 Python.org — Daily title check / "
+        "Website title: Welcome to Python.org"
+    )
