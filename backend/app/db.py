@@ -27,6 +27,7 @@ one-time ``sqlcipher_export`` migration of the existing plaintext DB.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -43,6 +44,12 @@ from . import secrets as secrets_store
 logger = logging.getLogger(__name__)
 
 DB_DIR = Path(__file__).resolve().parents[1] / "data"
+
+# 3.1: the on-disk home of artifact files. The global artifacts list
+# only ever returns rows whose file lives under here (same rule as the
+# download/preview endpoints: a row pointing outside this dir, or at a
+# file that no longer exists, is a dead link and must never be listed).
+ARTIFACTS_DIR = DB_DIR / "artifacts"
 
 
 def get_default_db_path() -> Path:
@@ -524,7 +531,25 @@ def _init_db_once(db_path: Optional[str] = None) -> None:
                 title TEXT NOT NULL,
                 summary TEXT,
                 metadata TEXT NOT NULL,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                -- 3.3: versioned artifacts. job_id/run_id trace the
+                -- run that produced this version; logical_key
+                -- ("<task_id>:<format>") groups a version chain;
+                -- parent_artifact_id links v(n+1) to v(n); version
+                -- counts within the chain; sha256 is the file's
+                -- content hash; status is ready (live) / superseded
+                -- (old version, file kept) — a deleted artifact has
+                -- no row (its tombstone is an audit-log event, see
+                -- delete_artifact_and_file); updated_at is the last
+                -- row mutation (rename / supersede).
+                job_id TEXT,
+                run_id TEXT,
+                parent_artifact_id TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                logical_key TEXT,
+                sha256 TEXT,
+                status TEXT NOT NULL DEFAULT 'ready',
+                updated_at REAL
             );
 
             CREATE TABLE IF NOT EXISTS research_packages (
@@ -560,6 +585,34 @@ def _init_db_once(db_path: Optional[str] = None) -> None:
                 latency_ms INTEGER NOT NULL, status TEXT NOT NULL, output_hash TEXT NOT NULL,
                 created_at REAL NOT NULL
             );
+
+            -- Phase 2 item 2.11 (P2-25 / S7-5/10): append-only
+            -- observation history for scheduled jobs. One row per run,
+            -- written by the single finalizer
+            -- (scheduler._record_run_completion_sync) so the tick and
+            -- run-now paths record identically. Rows are never
+            -- updated or deleted — the series IS the history (price
+            -- over time, title changes). task_id is unique per run,
+            -- so the partial index makes a re-finalize after a
+            -- restart append nothing (INSERT OR IGNORE), mirroring
+            -- the 2.10 outbox dedup.
+            CREATE TABLE IF NOT EXISTS observation_runs (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                task_id TEXT,
+                run_at REAL NOT NULL,
+                outcome TEXT NOT NULL,
+                status TEXT,
+                kind TEXT,
+                price REAL,
+                previous_price REAL,
+                text_hash TEXT,
+                page_title TEXT,
+                result_id TEXT,
+                observation_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_observation_runs_job ON observation_runs(job_id, run_at ASC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_observation_runs_task ON observation_runs(task_id) WHERE task_id IS NOT NULL;
 
             CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id);
             CREATE INDEX IF NOT EXISTS idx_semantic_expiry ON user_semantic_facts(expires_at);
@@ -690,12 +743,47 @@ def _init_db_once(db_path: Optional[str] = None) -> None:
             "messages": {
                 "task_id": "TEXT",
             },
+            # 3.3: versioned artifacts (E6 / A-04, A-05, A-14).
+            # Additive and idempotent: only missing columns are
+            # added, so re-running on an already-migrated DB is a
+            # no-op. ADD COLUMN ... DEFAULT backfills pre-existing
+            # rows with version=1 / status='ready' — a legacy row is
+            # the first (and only) version of its chain, live.
+            "artifacts": {
+                "job_id": "TEXT",
+                "run_id": "TEXT",
+                "parent_artifact_id": "TEXT",
+                "version": "INTEGER NOT NULL DEFAULT 1",
+                "logical_key": "TEXT",
+                "sha256": "TEXT",
+                "status": "TEXT NOT NULL DEFAULT 'ready'",
+                "updated_at": "REAL",
+            },
         }
         for table, columns in migrations.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, spec in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {spec}")
+        # 3.3 backfill: updated_at has no column default, so legacy
+        # rows get it from created_at. Only NULLs are touched, so
+        # the statement is safe to run on every boot.
+        conn.execute(
+            "UPDATE artifacts SET updated_at = created_at WHERE updated_at IS NULL"
+        )
+        # 3.3 version-chain indexes. Created here — AFTER the
+        # migration above — not in the executescript: on a legacy DB
+        # the artifacts table has no logical_key column yet when the
+        # script runs, and CREATE INDEX on a missing column fails
+        # the whole init. IF NOT EXISTS keeps this idempotent.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_logical_key"
+            " ON artifacts(logical_key, version DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_task_format"
+            " ON artifacts(task_id, file_format, version DESC)"
+        )
 
 
 def create_chat(title: Optional[str] = None, db_path: Optional[str] = None) -> dict[str, Any]:
@@ -1159,6 +1247,99 @@ def get_task_checkpoint(task_id: str, db_path: Optional[str] = None) -> Optional
 
 
 # ---------------------------------------------------------------------------
+# Phase 2 item 2.11 (P2-25 / S7-5/10): append-only observation history.
+# One row per scheduled observation run. Never updated, never deleted.
+# ---------------------------------------------------------------------------
+
+def record_observation_run(
+    job_id: str,
+    task_id: str | None,
+    outcome: str,
+    *,
+    status: str | None = None,
+    kind: str | None = None,
+    price: float | None = None,
+    previous_price: float | None = None,
+    text_hash: str | None = None,
+    page_title: str | None = None,
+    result_id: str | None = None,
+    observation: dict[str, Any] | None = None,
+    db_path: Optional[str] = None,
+) -> str | None:
+    """Append one observation run row. Idempotent per run: a second
+    call with the same task_id inserts nothing (partial UNIQUE index)
+    and returns None, so a re-finalize after a restart cannot double
+    the history. Returns the new row id, or None on a duplicate."""
+    import uuid
+
+    row_id = f"obsrun_{uuid.uuid4().hex[:16]}"
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO observation_runs
+               (id, job_id, task_id, run_at, outcome, status, kind,
+                price, previous_price, text_hash, page_title,
+                result_id, observation_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row_id, job_id, task_id, time.time(), outcome, status, kind,
+                price, previous_price, text_hash, page_title, result_id,
+                json.dumps(observation or {}),
+            ),
+        )
+        return row_id if cur.rowcount else None
+
+
+def list_observation_runs(
+    job_id: str, *, limit: int = 100, db_path: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """The run series for a job, oldest first. The baseline is the
+    earliest run — rows[0] — never the latest. run_at ties (two
+    runs in the same second) break by insertion order (rowid), not
+    by the random row id."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT * FROM observation_runs
+               WHERE job_id = ? ORDER BY run_at ASC, rowid ASC LIMIT ?""",
+            (job_id, limit),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["observation"] = json.loads(d.pop("observation_json") or "{}")
+        except Exception:
+            d["observation"] = {}
+        out.append(d)
+    return out
+
+
+def get_observation_baseline(
+    job_id: str, *, db_path: Optional[str] = None
+) -> dict[str, Any] | None:
+    """The earliest recorded run for a job — the watch baseline."""
+    runs = list_observation_runs(job_id, limit=1, db_path=db_path)
+    return runs[0] if runs else None
+
+
+def get_observation_run_by_task(
+    task_id: str, *, db_path: Optional[str] = None
+) -> dict[str, Any] | None:
+    """The history row written for one run's task_id, or None."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM observation_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["observation"] = json.loads(d.pop("observation_json") or "{}")
+    except Exception:
+        d["observation"] = {}
+    return d
+
+
+# ---------------------------------------------------------------------------
 # Durable task records (Stream D, RC-LIVE-05)
 # ---------------------------------------------------------------------------
 
@@ -1285,10 +1466,56 @@ def get_checkpoints_for_chat(conversation_id: str, db_path: Optional[str] = None
 # Artifact Metadata Registry and Storage
 # ---------------------------------------------------------------------------
 
+def _artifact_version_value(artifact: dict[str, Any], meta_dict: dict[str, Any]) -> int:
+    """Resolve the version column: an explicit ``version`` wins,
+    then metadata ``version``, then the 3.1 cumulative ``runs``
+    count (a cumulative file's version IS its run count), else 1."""
+    for raw in (artifact.get("version"), meta_dict.get("version"), meta_dict.get("runs")):
+        if raw is None:
+            continue
+        try:
+            version = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if version >= 1:
+            return version
+    return 1
+
+
+def _sha256_of_file(filepath: str) -> Optional[str]:
+    """Content hash of an existing artifact file, else None. A
+    missing/unreadable file is not an error here — the row still
+    registers, and the list API hides it until the file exists."""
+    try:
+        path = Path(filepath)
+        if not path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def save_artifact(artifact: dict[str, Any], db_path: Optional[str] = None) -> dict[str, Any]:
-    """Register or update an artifact deliverable in persistent SQLite storage."""
+    """Register or update an artifact deliverable in persistent SQLite storage.
+
+    3.3: a caller that supplies no ``artifact_id`` gets a fresh
+    ``art_<uuid4hex>`` id (never a bare hex, never a deterministic
+    ``art_<task>_<format>`` id — re-renders are new versions, not
+    upserts of the same row). Callers that DO supply an id keep it:
+    the cumulative ``scheduled-<job>`` row and the agent-memory
+    diagram id are stable by design. Version/status/logical_key
+    resolve from explicit keys first, then metadata (so the 3.1
+    metadata-derived status/version contract still holds for rows
+    saved the old way), then the defaults: version 1, status
+    ``completed`` for a newly registered deliverable (the ``ready``
+    value is the migration backfill for pre-3.3 rows only).
+    """
     from .privacy import scrub_persistent, classify_sensitivity, Sensitivity
-    art_id = artifact.get("artifact_id") or uuid.uuid4().hex
+    art_id = artifact.get("artifact_id") or f"art_{uuid.uuid4().hex}"
     task_id = artifact.get("task_id") or ""
     conversation_id = artifact.get("conversation_id") or ""
     filename = artifact.get("filename") or f"artifact_{art_id}"
@@ -1303,6 +1530,19 @@ def save_artifact(artifact: dict[str, Any], db_path: Optional[str] = None) -> di
     meta_dict = artifact.get("metadata") or {}
     meta_json = json.dumps(scrub_persistent(_json_serializable(meta_dict)))
     created_at = float(artifact.get("created_at") or time.time())
+    now = time.time()
+    version = _artifact_version_value(artifact, meta_dict)
+    # 3.1 contract: no explicit status anywhere means a finished
+    # deliverable ("completed"); an explicit metadata status (e.g.
+    # "draft") is honoured. The 'ready' storage state is only the
+    # migration backfill for pre-3.3 rows (see _artifact_row_to_dict,
+    # which presents 'ready' as 'completed').
+    status = str(artifact.get("status") or meta_dict.get("status") or "completed")
+    logical_key = artifact.get("logical_key") or meta_dict.get("logical_key") or None
+    job_id = artifact.get("job_id") or meta_dict.get("job_id") or None
+    run_id = artifact.get("run_id") or meta_dict.get("run_id") or None
+    parent_artifact_id = artifact.get("parent_artifact_id") or None
+    sha256 = artifact.get("sha256") or _sha256_of_file(filepath)
 
     with get_connection(db_path) as conn:
         conn.execute(
@@ -1310,9 +1550,10 @@ def save_artifact(artifact: dict[str, Any], db_path: Optional[str] = None) -> di
             INSERT INTO artifacts (
                 artifact_id, task_id, conversation_id, filename, filepath,
                 file_format, mime_type, file_size_bytes, title, summary,
-                metadata, created_at
+                metadata, created_at, job_id, run_id, parent_artifact_id,
+                version, logical_key, sha256, status, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(artifact_id) DO UPDATE SET
                 task_id = excluded.task_id,
                 conversation_id = excluded.conversation_id,
@@ -1323,17 +1564,56 @@ def save_artifact(artifact: dict[str, Any], db_path: Optional[str] = None) -> di
                 file_size_bytes = excluded.file_size_bytes,
                 title = excluded.title,
                 summary = excluded.summary,
-                metadata = excluded.metadata
+                metadata = excluded.metadata,
+                job_id = excluded.job_id,
+                run_id = excluded.run_id,
+                parent_artifact_id = excluded.parent_artifact_id,
+                version = excluded.version,
+                logical_key = excluded.logical_key,
+                sha256 = excluded.sha256,
+                status = excluded.status,
+                updated_at = excluded.updated_at
             """,
             (
                 art_id, task_id, conversation_id, filename, filepath,
                 file_format, mime_type, file_size_bytes, title, summary,
-                meta_json, created_at,
+                meta_json, created_at, job_id, run_id, parent_artifact_id,
+                version, logical_key, sha256, status, now,
             ),
         )
         conn.commit()
 
     return get_artifact(art_id, db_path=db_path) or artifact
+
+
+def _artifact_dict_with_status_version(d: dict[str, Any]) -> dict[str, Any]:
+    """Attach the 3.3 ``status``/``version`` keys to an artifact dict
+    read from SQLite. The real columns win; a NULL column (a row
+    written by raw SQL against the pre-3.3 schema, or an old DB
+    whose migration has not run) falls back to the 3.1 metadata
+    derivation. The ``ready`` storage state — the migration backfill
+    for pre-3.3 rows — is presented as ``completed``: to every
+    reader a live deliverable is a finished deliverable, whichever
+    of the two values the row happens to carry."""
+    try:
+        meta = d.get("metadata") or {}
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+    except Exception:
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    d["metadata"] = meta
+    raw_status = d.get("status")
+    if raw_status in (None, ""):
+        raw_status = meta.get("status") or "completed"
+    d["status"] = "completed" if raw_status == "ready" else str(raw_status)
+    try:
+        version = int(d.get("version") or meta.get("version") or meta.get("runs") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    d["version"] = max(1, version)
+    return d
 
 
 def get_artifact(artifact_id: str, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -1342,12 +1622,7 @@ def get_artifact(artifact_id: str, db_path: Optional[str] = None) -> Optional[di
         row = conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
         if not row:
             return None
-        d = dict(row)
-        try:
-            d["metadata"] = json.loads(d.get("metadata") or "{}")
-        except Exception:
-            d["metadata"] = {}
-        return d
+        return _artifact_dict_with_status_version(dict(row))
 
 
 def list_task_artifacts(task_id: str, db_path: Optional[str] = None) -> list[dict[str, Any]]:
@@ -1357,15 +1632,7 @@ def list_task_artifacts(task_id: str, db_path: Optional[str] = None) -> list[dic
             "SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC",
             (task_id,),
         ).fetchall()
-        results = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["metadata"] = json.loads(d.get("metadata") or "{}")
-            except Exception:
-                d["metadata"] = {}
-            results.append(d)
-        return results
+        return [_artifact_dict_with_status_version(dict(r)) for r in rows]
 
 
 def list_conversation_artifacts(conversation_id: str, db_path: Optional[str] = None) -> list[dict[str, Any]]:
@@ -1375,15 +1642,7 @@ def list_conversation_artifacts(conversation_id: str, db_path: Optional[str] = N
             "SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at DESC",
             (conversation_id,),
         ).fetchall()
-        results = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["metadata"] = json.loads(d.get("metadata") or "{}")
-            except Exception:
-                d["metadata"] = {}
-            results.append(d)
-        return results
+        return [_artifact_dict_with_status_version(dict(r)) for r in rows]
 
 
 def delete_artifact(artifact_id: str, db_path: Optional[str] = None) -> bool:
@@ -1392,6 +1651,394 @@ def delete_artifact(artifact_id: str, db_path: Optional[str] = None) -> bool:
         cur = conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# 3.3: Versioned artifacts (E6 / A-04, A-05, A-14)
+# ---------------------------------------------------------------------------
+
+def get_current_artifact(
+    task_id: str,
+    file_format: str,
+    *,
+    logical_key: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """The live (newest) version of one logical artifact, or None.
+
+    The ``logical_key`` chain is tried first; when a chain has no
+    keyed row yet (e.g. a pre-3.3 row registered before keys
+    existed), the newest live row for the same (task_id, format)
+    with no key is the current version, so the first 3.3 re-render
+    of an old artifact becomes v2 with the old row as its parent.
+    Superseded versions never count as current."""
+    fmt = (file_format or "").lower().strip(".")
+    with get_connection(db_path) as conn:
+        row = None
+        if logical_key:
+            row = conn.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE logical_key = ? AND status IN ('ready', 'completed')
+                ORDER BY version DESC, created_at DESC LIMIT 1
+                """,
+                (logical_key,),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE task_id = ? AND LOWER(file_format) = ?
+                  AND logical_key IS NULL
+                  AND status IN ('ready', 'completed')
+                ORDER BY version DESC, created_at DESC LIMIT 1
+                """,
+                (task_id, fmt),
+            ).fetchone()
+        if row is None:
+            return None
+        return _artifact_dict_with_status_version(dict(row))
+
+
+def get_artifact_by_task_format_version(
+    task_id: str,
+    file_format: str,
+    version: Optional[int] = None,
+    db_path: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Lookup by ``(task_id, format, version)`` — the stable
+    reference for old consumers. ``version=None`` resolves the
+    current version; an explicit version resolves that version
+    (superseded ones included — an old reference must keep
+    resolving after a re-render). A pre-3.3 row addressed by its
+    deterministic id (``art_<task>_<format>``) resolves as v1 when
+    no versioned row matches, so references stored before 3.3
+    never go dangling."""
+    fmt = (file_format or "").lower().strip(".")
+    with get_connection(db_path) as conn:
+        row = None
+        if version is not None:
+            row = conn.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE task_id = ? AND LOWER(file_format) = ? AND version = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (task_id, fmt, int(version)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE task_id = ? AND LOWER(file_format) = ?
+                  AND status IN ('ready', 'completed')
+                ORDER BY version DESC, created_at DESC LIMIT 1
+                """,
+                (task_id, fmt),
+            ).fetchone()
+        if row is not None:
+            return _artifact_dict_with_status_version(dict(row))
+    # Legacy fallback: the pre-3.3 deterministic id. An explicit
+    # version resolves the legacy row as v1 (superseded or not — an
+    # old reference must keep resolving); with no version, only a
+    # LIVE legacy row counts as current — a superseded one must not
+    # come back to life just because its successor was deleted.
+    legacy = get_artifact(f"art_{task_id}_{fmt}", db_path=db_path)
+    if legacy is None:
+        return None
+    if version is not None:
+        return legacy if legacy.get("version", 1) == int(version) else None
+    return legacy if legacy.get("status") != "superseded" else None
+
+
+def supersede_artifact(artifact_id: str, db_path: Optional[str] = None) -> bool:
+    """Mark a live version ``superseded``. The file is KEPT on disk
+    and the row stays — only its status changes, so the old version
+    remains downloadable by id. A row that is already superseded
+    (or missing) is left untouched and the call returns False."""
+    now = time.time()
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE artifacts SET status = 'superseded', updated_at = ?
+            WHERE artifact_id = ? AND status IN ('ready', 'completed')
+            """,
+            (now, artifact_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def list_all_artifact_rows(db_path: Optional[str] = None) -> list[dict[str, Any]]:
+    """Every artifact row (id, filepath, status) — the startup orphan
+    reconciliation's input (3.5 O3). No file-existence filtering here:
+    the reconciler needs the dead rows too."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT artifact_id, filepath, status FROM artifacts"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_artifact_missing(artifact_id: str, db_path: Optional[str] = None) -> bool:
+    """Mark a live artifact row ``missing`` (3.5 O3).
+
+    NOTE — new status value: ``missing`` is outside the pre-3.5
+    vocabulary (``ready``/``completed``/``superseded``). It means
+    "the row exists but its file is gone from disk" — neither
+    "completed" (a live deliverable) nor "superseded" (replaced by
+    a newer version) says that honestly. A ``missing`` row never
+    counts as current, never lists (the list already hides
+    file-less rows), and is never served. Only a live row is
+    marked; an already-superseded or already-missing row is left
+    untouched and the call returns False."""
+    now = time.time()
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE artifacts SET status = 'missing', updated_at = ?
+            WHERE artifact_id = ? AND status IN ('ready', 'completed')
+            """,
+            (now, artifact_id),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def list_artifact_versions(artifact_id: str, db_path: Optional[str] = None) -> Optional[list[dict[str, Any]]]:
+    """Version history of one artifact's chain (3.5 O6).
+
+    Every row sharing the artifact's ``logical_key`` (or, for
+    pre-3.3 rows with no key, the same task + format), newest version
+    first — superseded versions included, so the workspace grid can
+    show the full history with each version's status. Returns None
+    when the artifact does not exist."""
+    row = get_artifact(artifact_id, db_path=db_path)
+    if row is None:
+        return None
+    key = row.get("logical_key")
+    with get_connection(db_path) as conn:
+        if key:
+            rows = conn.execute(
+                """
+                SELECT * FROM artifacts WHERE logical_key = ?
+                ORDER BY version DESC, created_at DESC
+                """,
+                (key,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE task_id = ? AND LOWER(file_format) = ?
+                ORDER BY version DESC, created_at DESC
+                """,
+                (row.get("task_id") or "", (row.get("file_format") or "").lower()),
+            ).fetchall()
+    return [_artifact_dict_with_status_version(dict(r)) for r in rows]
+
+
+def rename_artifact(
+    artifact_id: str,
+    *,
+    title: Optional[str] = None,
+    filename: Optional[str] = None,
+    filepath: Optional[str] = None,
+    file_size_bytes: Optional[int] = None,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Row half of a rename (the file move itself is the caller's
+    job — see the PATCH endpoint). Only the title / filename /
+    filepath / size change; version, status, logical_key and
+    parentage are untouched, so a rename can never resurrect a
+    superseded version: renaming one raises ValueError. A missing
+    row raises KeyError."""
+    from .privacy import scrub_persistent
+
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT status FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(artifact_id)
+        if row["status"] == "superseded":
+            raise ValueError("cannot rename a superseded artifact version")
+        updates: dict[str, Any] = {"updated_at": time.time()}
+        if title is not None:
+            updates["title"] = scrub_persistent(title)
+        if filename is not None:
+            updates["filename"] = filename
+        if filepath is not None:
+            updates["filepath"] = filepath
+        if file_size_bytes is not None:
+            updates["file_size_bytes"] = int(file_size_bytes)
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        conn.execute(
+            f"UPDATE artifacts SET {assignments} WHERE artifact_id = ?",
+            (*updates.values(), artifact_id),
+        )
+        conn.commit()
+    updated = get_artifact(artifact_id, db_path=db_path)
+    if updated is None:  # pragma: no cover — row existed above
+        raise KeyError(artifact_id)
+    return updated
+
+
+def delete_artifact_and_file(
+    artifact_id: str, db_path: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Delete an artifact's row AND its file together (3.3 DELETE).
+
+    The row is deleted first: a crash after the row delete leaves
+    an orphan file no API will ever return (no row, no download),
+    while the reverse order could leave a live row pointing at a
+    deleted file. The file is removed only when it really lives
+    inside the artifacts dir — a row pointing outside it (e.g. a
+    traversal row) loses its row but never deletes an arbitrary
+    path. Returns the deleted row (with ``file_deleted``) or None
+    when the row did not exist. The audit tombstone is the
+    caller's job: see the DELETE endpoint, which appends an
+    ``artifact_deleted`` event to the hash-chained audit log."""
+    row = get_artifact(artifact_id, db_path=db_path)
+    if row is None:
+        return None
+    if not delete_artifact(artifact_id, db_path=db_path):
+        return None
+    file_deleted = False
+    filepath = row.get("filepath") or ""
+    if _artifact_file_exists_on_disk(filepath):
+        try:
+            Path(filepath).unlink()
+            file_deleted = True
+        except OSError:
+            logger.warning("artifact file could not be deleted: %s", filepath)
+    return {**row, "file_deleted": file_deleted}
+
+
+# ---------------------------------------------------------------------------
+# 3.1: Global artifacts list (GET /api/artifacts)
+# ---------------------------------------------------------------------------
+
+ARTIFACTS_PAGE_DEFAULT_LIMIT = 20
+ARTIFACTS_PAGE_MAX_LIMIT = 100
+ARTIFACT_SORTS = {
+    "newest": "created_at DESC",
+    "oldest": "created_at ASC",
+    "name": "title COLLATE NOCASE ASC, filename COLLATE NOCASE ASC",
+    "size": "file_size_bytes DESC, created_at DESC",
+}
+
+
+def _artifact_file_exists_on_disk(filepath: str) -> bool:
+    """True only when the artifact file really exists, inside the
+    artifacts dir. A row whose file was deleted (or that points
+    outside the dir, e.g. a traversal row) is a dead link: it must
+    never be listed, downloaded, or previewed."""
+    try:
+        resolved = Path(filepath or "").resolve()
+    except Exception:
+        return False
+    try:
+        resolved.relative_to(ARTIFACTS_DIR.resolve())
+    except ValueError:
+        return False
+    return resolved.is_file()
+
+
+def _artifact_row_to_dict(row: Any) -> dict[str, Any]:
+    # 3.3: status/version now come from the real columns (see
+    # _artifact_dict_with_status_version); metadata is only the
+    # fallback for rows whose columns are NULL.
+    return _artifact_dict_with_status_version(dict(row))
+
+
+def list_artifacts(
+    *,
+    file_format: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    sort: str = "newest",
+    limit: int = ARTIFACTS_PAGE_DEFAULT_LIMIT,
+    offset: int = 0,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Paged, filtered list of all artifacts, newest first by default.
+
+    Only rows whose file actually exists on disk (inside
+    :data:`ARTIFACTS_DIR`) are returned or counted: ``total`` is the
+    count of live rows, and paging slices *after* the dead-link
+    exclusion, so a page is never short because a deleted file's row
+    occupied a slot. The table is small and file existence is a disk
+    check SQLite cannot do, so all matching rows are fetched, then
+    filtered in Python, then sliced.
+    """
+    if sort not in ARTIFACT_SORTS:
+        raise ValueError(f"unknown artifact sort: {sort!r}")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = ARTIFACTS_PAGE_DEFAULT_LIMIT
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(ARTIFACTS_PAGE_MAX_LIMIT, limit))
+    offset = max(0, offset)
+
+    query = "SELECT * FROM artifacts WHERE 1 = 1"
+    params: list[Any] = []
+    if file_format:
+        query += " AND LOWER(file_format) = LOWER(?)"
+        params.append(file_format)
+    if conversation_id:
+        query += " AND conversation_id = ?"
+        params.append(conversation_id)
+    if job_id:
+        # 3.3: job_id lives in a real column now; the metadata
+        # lookup stays so pre-3.3 rows (job_id only in metadata)
+        # still match.
+        query += " AND (job_id = ? OR json_extract(metadata, '$.job_id') = ?)"
+        params.extend([job_id, job_id])
+    if status:
+        # 3.3: the status column is authoritative. 'ready' is the
+        # migration backfill for pre-3.3 rows and is presented as
+        # 'completed' (see _artifact_dict_with_status_version), so
+        # a 'completed' filter matches both stored values. A NULL
+        # column (raw-SQL row, migration not run) falls back to the
+        # 3.1 metadata derivation, exactly as the display does.
+        query += (
+            " AND (COALESCE(status, COALESCE(json_extract(metadata, '$.status'), 'completed')) = ?"
+            " OR (status = 'ready' AND ? = 'completed'))"
+        )
+        params.extend([status, status])
+    if q:
+        # Escape LIKE wildcards in the user text; ESCAPE '\' makes the
+        # backslash an escape in SQLite (it is NOT the default).
+        safe_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{safe_q}%"
+        query += (
+            " AND (title LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\'"
+            " OR summary LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern])
+    query += f" ORDER BY {ARTIFACT_SORTS[sort]}"
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, params).fetchall()
+    live = [
+        _artifact_row_to_dict(r)
+        for r in rows
+        if _artifact_file_exists_on_disk(r["filepath"])
+    ]
+    total = len(live)
+    return {
+        "items": live[offset:offset + limit],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1442,6 +2089,26 @@ def get_research_package(package_id: str, db_path: Optional[str] = None) -> Opti
     """Retrieve a research package by its unique package_id."""
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM research_packages WHERE package_id = ?", (package_id,)).fetchone()
+        if not row:
+            return None
+        res = dict(row)
+        try:
+            res["data"] = json.loads(secrets_store.decrypt_text(res["data_json"]) or "{}")
+        except Exception:
+            res["data"] = {}
+        return res
+
+
+def get_latest_package_for_task(task_id: str, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Retrieve the most recent research package for a task (3.5 O2).
+
+    The re-export endpoint re-renders an artifact's stored package in
+    another format; the package is keyed by task, not by artifact."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM research_packages WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
         if not row:
             return None
         res = dict(row)

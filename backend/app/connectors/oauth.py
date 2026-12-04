@@ -26,6 +26,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 from . import GmailConnector, OutlookConnector, GoogleCalendarConnector, GoogleDriveConnector, SlackConnector, GitHubConnector
+from .base import ConnectorError
 
 _PROVIDER = {
     # drive.readonly is required for search/extract on the user's EXISTING
@@ -168,6 +169,15 @@ def _redirect_origin() -> str:
     return f"http://{host}:{port}"
 
 
+class RefreshTransportError(RuntimeError):
+    """The OAuth token endpoint could not be reached at all (2.16).
+
+    Distinct from a dead token: a transport failure says nothing
+    about the stored token, so callers must report "unknown / try
+    again", never "reconnect".
+    """
+
+
 def _reconnect_error(provider_label: str, err_str: str) -> str:
     """Map an auth failure to the reconnect instruction (H4).
 
@@ -301,6 +311,13 @@ class OAuthManager:
                 if new_token:
                     self.set_tokens(provider, access_token=new_token)
                     return new_token
+        except httpx.HTTPError as exc:
+            # 2.16: the token endpoint could not be reached — that is
+            # a transport failure, not a dead token. Callers must
+            # report "unknown", never "reconnect".
+            raise RefreshTransportError(
+                f"{provider} token endpoint could not be reached ({exc.__class__.__name__})"
+            ) from exc
         except Exception:
             pass
         return None
@@ -324,7 +341,14 @@ class OAuthManager:
             conn = self.connector("gmail")
             if not conn.configured:
                 # Try refresh if we have a refresh token
-                new_tok = self.refresh_access_token(provider)
+                try:
+                    new_tok = self.refresh_access_token(provider)
+                except RefreshTransportError:
+                    # 2.16: token endpoint unreachable — status unknown,
+                    # not a dead token; stored tokens left alone.
+                    return {"configured": is_cfg, "connected": False, "account": None,
+                            "error": "Google could not be reached — connection status unknown, try again",
+                            "client_configured": client_cfg, "status": "unknown"}
                 if not new_tok:
                     # H4: a refresh token that exists but fails (or no
                     # usable token at all) is a dead token, not a
@@ -349,7 +373,14 @@ class OAuthManager:
         elif provider == "microsoft":
             conn = self.connector("outlook")
             if not conn.configured:
-                new_tok = self.refresh_access_token(provider)
+                try:
+                    new_tok = self.refresh_access_token(provider)
+                except RefreshTransportError:
+                    # 2.16: token endpoint unreachable — status unknown,
+                    # not a dead token; stored tokens left alone.
+                    return {"configured": is_cfg, "connected": False, "account": None,
+                            "error": "Outlook could not be reached — connection status unknown, try again",
+                            "client_configured": client_cfg, "status": "unknown"}
                 if not new_tok:
                     has_refresh = bool(self._refresh_tokens.get(provider))
                     err = (
@@ -368,6 +399,68 @@ class OAuthManager:
             except Exception as exc:
                 return {"configured": True, "connected": False, "account": None,
                         "error": _reconnect_error("Outlook", str(exc)), "client_configured": client_cfg}
+        elif provider in ("slack", "github"):
+            # P1-13 / S4-01 (2.7): live-probe the provider instead of
+            # trusting token presence — a revoked token used to report
+            # "connected". Slack auth.test, GitHub /user. A 401/invalid
+            # token is disconnected + reconnect error; a transport
+            # failure is "unknown", never "connected" and never a
+            # reconnect claim (the token may be fine).
+            label = "Slack" if provider == "slack" else "GitHub"
+            is_connected = bool(self._tokens.get(provider))
+            if not is_connected:
+                return {
+                    "configured": is_cfg,
+                    "connected": False,
+                    "account": None,
+                    "error": f"{label} is not connected",
+                    "client_configured": client_cfg,
+                    "status": "disconnected",
+                }
+            try:
+                conn = self.connector(provider)
+                if provider == "slack":
+                    data = conn._request("GET", "/api/auth.test")
+                    if data.get("ok"):
+                        return {
+                            "configured": True, "connected": True,
+                            "account": data.get("user") or data.get("team"),
+                            "error": None, "client_configured": client_cfg,
+                            "status": "connected",
+                        }
+                    err_msg = data.get("error", "unknown_error")
+                    if err_msg in ("invalid_auth", "token_revoked", "account_inactive"):
+                        err = _reconnect_error(label, f"401 {err_msg}")
+                    else:
+                        err = _reconnect_error(label, err_msg)
+                    return {
+                        "configured": True, "connected": False, "account": None,
+                        "error": err, "client_configured": client_cfg,
+                        "status": "disconnected",
+                    }
+                data = conn._request("GET", "/user")
+                return {
+                    "configured": True, "connected": True,
+                    "account": data.get("login"),
+                    "error": None, "client_configured": client_cfg,
+                    "status": "connected",
+                }
+            except ConnectorError as exc:
+                return {
+                    "configured": True, "connected": False, "account": None,
+                    "error": _reconnect_error(label, str(exc)),
+                    "client_configured": client_cfg, "status": "disconnected",
+                }
+            except httpx.HTTPError as exc:
+                return {
+                    "configured": True, "connected": False, "account": None,
+                    "error": (
+                        f"{label} could not be reached — connection status "
+                        f"unknown ({exc.__class__.__name__}); the token was "
+                        "not checked, try again."
+                    ),
+                    "client_configured": client_cfg, "status": "unknown",
+                }
         else:
             is_connected = bool(self._tokens.get(provider))
             return {
@@ -393,6 +486,10 @@ class OAuthManager:
                 # credentials) instead of forcing the user to re-paste
                 # secrets the backend already holds.
                 "client_configured": info.get("client_configured", False),
+                # 2.7: slack/github live probes report "unknown" on a
+                # transport failure — surfaced so the UI can tell it
+                # apart from "disconnected".
+                "status": info.get("status", "connected" if info["connected"] else "disconnected"),
             })
         return results
 

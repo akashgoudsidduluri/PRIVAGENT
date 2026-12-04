@@ -332,7 +332,13 @@ def is_email_interval_change_instruction(text: str) -> bool:
 
 
 def get_active_email_mission(chat_id: Optional[str] = None, db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """The active email mission for this chat, or the single active one."""
+    """The active email mission for THIS chat only.
+
+    Emergency fix (audit S2-F2): the old single-mission fallback
+    returned another chat's Gmail mission when exactly one active
+    email mission existed anywhere, so a prompt typed in a fresh
+    chat could rewrite a different chat's mission. No cross-chat
+    fallback: a mission in another chat is never this chat's."""
     missions = [m for m in db.list_email_missions(db_path=db_path) if m.get("status") == "active"]
     if not missions:
         return None
@@ -340,8 +346,6 @@ def get_active_email_mission(chat_id: Optional[str] = None, db_path: Optional[st
         for m in missions:
             if m.get("conversation_id") == chat_id:
                 return m
-    if len(missions) == 1:
-        return missions[0]
     return None
 
 

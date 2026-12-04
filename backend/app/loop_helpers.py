@@ -98,6 +98,7 @@ CANONICAL_FORMAT_MAP: dict[str, str] = {
     "doc": "docx",
     "webpage": "html",
     "web": "html",
+    "text": "txt",
 }
 canonical_format_map = CANONICAL_FORMAT_MAP
 

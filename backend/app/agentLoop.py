@@ -5128,7 +5128,17 @@ def _record_working_context_turn(task_id: str) -> None:
     failure must never break the task record that was just
     persisted. Only what the turn proves is recorded (a watch marker
     in the reply, URLs in a completed reply, a sanitised query
-    phrase) — see working_context.note_completed_turn."""
+    phrase) — see working_context.note_completed_turn. 2.15: gated on
+    zero retention like _persist_task_record — a zero-retention turn
+    records nothing. (Bare-name redaction is DEFERRED as a documented
+    decision: names are out of scope for persisted blobs.)"""
+    try:
+        from .zero_retention import checkpoints_allowed
+
+        if not checkpoints_allowed():
+            return
+    except Exception:
+        pass
     try:
         record = real_hub.tasks.get(task_id)
         if record is None or not getattr(record, "chat_id", None):
@@ -5913,6 +5923,7 @@ async def _run_task_impl(task_id: str) -> None:
         record.state = "running"
         record.message = "Analysing your resume and searching public listings…"
         await real_hub.broadcast_progress(record)
+        _job_failed = False
         try:
             _job_answer = await asyncio.to_thread(
                 handle_job_discovery_instruction,
@@ -5922,15 +5933,27 @@ async def _run_task_impl(task_id: str) -> None:
                 task_id=task_id,
             )
         except Exception as exc:
+            _job_failed = True
             _job_answer = (
                 "The job discovery run failed with an internal error: "
                 f"{exc}. No spreadsheet was created and no monitor was set up."
             )
         record.steps_done = 1
-        # The handler's message says explicitly whether the XLSX and
-        # the monitor exist; "completed" here means the run finished
-        # and reported honestly, not that listings were found.
-        record.state = "completed"
+        # Phase 2.3 (S3-F3): the state must say whether the run
+        # produced its outcome. The handler returns a plain string
+        # (its signature is pinned by tests), so the caller reads
+        # the handler's own stable failure strings: "Nothing was
+        # searched" means a resume precondition was missing
+        # (blocked); "No spreadsheet, no monitor" means the run
+        # produced no outcome (failed); a raised exception is
+        # failed. Only a run reporting a spreadsheet/monitor is
+        # "completed".
+        if _job_failed or "No spreadsheet, no monitor" in _job_answer:
+            record.state = "failed"
+        elif "Nothing was searched" in _job_answer:
+            record.state = "blocked"
+        else:
+            record.state = "completed"
         record.message = _job_answer
         await real_hub.broadcast_progress(record)
         if chat_id:
@@ -5982,6 +6005,159 @@ async def _run_task_impl(task_id: str) -> None:
         )
     )
 
+    # A0. Monitoring exports (3.4): history / run reports. Zero
+    # browser ops — the builders read stored monitoring data and
+    # publish through the versioned artifact step. Runs BEFORE the
+    # research export branch (A): a monitoring-history ask would
+    # otherwise be compiled as a research deliverable and fail with
+    # "no prior research findings". Ids come from the objective's
+    # entities (the router and the objective share one matcher); a
+    # history ask with no mission id resolves to the chat's only
+    # mission, and asks for the id when the chat has none (or more
+    # than one).
+    if classification.operation_type in {
+        ResearchOperationType.EXPORT_MONITORING_HISTORY,
+        ResearchOperationType.EXPORT_SCHEDULED_RUN,
+    } and not _is_email_turn:
+        from .intent_router import detect_monitoring_export
+        from .monitoring_export import (
+            ExportNotFoundError,
+            HistoryTooLargeError,
+            export_monitoring_history,
+            export_scheduled_run,
+        )
+
+        _exp_entities: dict[str, Any] = dict(
+            getattr(classification.objective, "entities", None) or {}
+        )
+        _detected = detect_monitoring_export(record.instruction)
+        if _detected is not None:
+            for _k, _v in _detected[1].items():
+                _exp_entities.setdefault(_k, _v)
+        _is_history = (
+            classification.operation_type
+            == ResearchOperationType.EXPORT_MONITORING_HISTORY
+        )
+        _fmt = (
+            (classification.requested_format or _exp_entities.get("format") or "")
+            .lower()
+            .strip(" .")
+        )
+        if _is_history and not _fmt:
+            _fmt = "xlsx"
+        if not _is_history and not _fmt:
+            _fmt = "md"
+        _export_session_id = f"sess_export_{task_id}"
+        _blocked_message: Optional[str] = None
+        _mission_id = _exp_entities.get("mission_id")
+        _job_id = _exp_entities.get("job_id")
+        _run_id = _exp_entities.get("run_id")
+        if _is_history and not _mission_id and chat_id:
+            try:
+                from . import db as _exp_db
+
+                with _exp_db.get_connection() as _conn:
+                    _chat_missions = _conn.execute(
+                        "SELECT id FROM monitoring_missions"
+                        " WHERE conversation_id = ?",
+                        (chat_id,),
+                    ).fetchall()
+                if len(_chat_missions) == 1:
+                    _mission_id = _chat_missions[0]["id"]
+            except Exception:
+                pass
+        if _is_history and not _mission_id:
+            _blocked_message = (
+                "Which monitoring mission should I export? Please name "
+                "its mission id (or export the history from the watch "
+                "card) — this chat has no single mission to export."
+            )
+        elif not _is_history and not _run_id:
+            _blocked_message = (
+                "Which run should I export? Please give the run id "
+                "(e.g. 'export run obsrun_… of job <job id> as md')."
+            )
+        elif not _is_history and not _job_id:
+            _blocked_message = (
+                "Which scheduled job is that run from? Please give the "
+                "job id (e.g. 'export run <run id> of job <job id>')."
+            )
+        _exported: Optional[dict[str, Any]] = None
+        if _blocked_message is None:
+            record.state = "running"
+            record.message = "Preparing monitoring export..."
+            await real_hub.broadcast_progress(record)
+            try:
+                if _is_history:
+                    _exported = export_monitoring_history(
+                        str(_mission_id), _fmt
+                    )
+                else:
+                    _exported = export_scheduled_run(
+                        str(_job_id), str(_run_id), _fmt
+                    )
+            except HistoryTooLargeError as exc:
+                _blocked_message = str(exc)
+            except ExportNotFoundError as exc:
+                _blocked_message = str(exc) + " — check the id and try again."
+            except ValueError as exc:
+                _blocked_message = str(exc)
+        if _exported is not None and Path(_exported["filepath"]).exists() and _exported["file_size_bytes"] > 0:
+            record.steps_done = 1
+            record.state = "completed"
+            _fn = _exported["filename"]
+            _fmt_upper = _exported["file_format"].upper()
+            _sz_kb = _exported["file_size_bytes"] / 1024.0
+            record.message = (
+                f"Exported the {'monitoring history' if _is_history else 'scheduled run report'} into **{_fn}** "
+                f"({_fmt_upper}, {_sz_kb:.1f} KB, version {_exported['version']}).\n\n"
+                f"📄 **Deliverable Ready:** [{_fn}] ({_fmt_upper}, {_sz_kb:.1f} KB). Available for download."
+            )
+            _export_memory = dict(initial_memory)
+            _export_memory["research_stage"] = "completed"
+            _export_memory["last_deliverable"] = _fn
+            _export_memory["monitoring_export"] = {
+                "artifact_id": _exported["artifact_id"],
+                "version": _exported["version"],
+                "logical_key": _exported.get("logical_key"),
+            }
+            _save_checkpoint_defensive(
+                task_id=task_id,
+                conversation_id=chat_id,
+                session_id=_export_session_id,
+                steps_done=1,
+                raw_url="",
+                history=[{"role": "assistant", "content": record.message}],
+                working_memory=_export_memory,
+            )
+            await real_hub.broadcast_progress(record)
+            if chat_id:
+                try:
+                    _persist_derived_memory(chat_id, "last_deliverable", _fn)
+                    _persist_agent_message(chat_id, record.message, evidence="monitoring_exported", task_id=task_id)
+                except Exception:
+                    pass
+            return
+        record.steps_done = 1
+        record.state = "blocked" if _blocked_message else "failed"
+        record.message = _blocked_message or "Failed to generate the monitoring export."
+        _save_checkpoint_defensive(
+            task_id=task_id,
+            conversation_id=chat_id,
+            session_id=_export_session_id,
+            steps_done=1,
+            raw_url="",
+            history=[{"role": "assistant", "content": record.message}],
+            working_memory={"research_stage": "blocked", "error": record.message},
+        )
+        await real_hub.broadcast_progress(record)
+        if chat_id:
+            try:
+                _persist_agent_message(chat_id, record.message, evidence="conversational", task_id=task_id)
+            except Exception:
+                pass
+        return
+
     # A. Deliverable-Only Execution
     if classification.operation_type == ResearchOperationType.EXPORT_EXISTING_PACKAGE and not _is_email_turn:
         export_session_id = f"sess_export_{task_id}"
@@ -5999,7 +6175,7 @@ async def _run_task_impl(task_id: str) -> None:
         )
         if res.is_ambiguous:
             record.steps_done = 1
-            record.state = "completed"
+            record.state = "blocked"
             record.message = res.clarification_message
             _save_checkpoint_defensive(
                 task_id=task_id,
@@ -6008,7 +6184,7 @@ async def _run_task_impl(task_id: str) -> None:
                 steps_done=1,
                 raw_url="",
                 history=[{"role": "assistant", "content": record.message}],
-                working_memory={"research_stage": "completed", "clarification": res.clarification_message},
+                working_memory={"research_stage": "blocked", "clarification": res.clarification_message},
             )
             await real_hub.broadcast_progress(record)
             if chat_id:
@@ -6020,7 +6196,7 @@ async def _run_task_impl(task_id: str) -> None:
 
         if not res.package:
             record.steps_done = 1
-            record.state = "completed"
+            record.state = "blocked"
             record.message = (
                 "No prior research findings or package found in this conversation to export. "
                 "Please specify a topic to research first (e.g., 'Research transformer architecture and generate a PDF')."
@@ -6032,7 +6208,7 @@ async def _run_task_impl(task_id: str) -> None:
                 steps_done=1,
                 raw_url="",
                 history=[{"role": "assistant", "content": record.message}],
-                working_memory={"research_stage": "completed", "error": record.message},
+                working_memory={"research_stage": "blocked", "error": record.message},
             )
             await real_hub.broadcast_progress(record)
             if chat_id:
@@ -6193,7 +6369,7 @@ async def _run_task_impl(task_id: str) -> None:
                     return
             else:
                 record.steps_done = 1
-                record.state = "completed"
+                record.state = "blocked"
                 record.message = "There is no active or paused mission to continue in this conversation. What would you like to research?"
                 await real_hub.broadcast_progress(record)
                 if chat_id:
@@ -6541,6 +6717,27 @@ async def _run_task_impl(task_id: str) -> None:
             elif is_email_mission_chat_update(record.instruction) and (
                 _active_email_mission is not None
                 or get_email_mission_for_chat(chat_id) is not None
+            ) and (
+                # Emergency fix (audit S2-F1): gate this branch on the
+                # OBJECTIVE, mirroring should_route_email_interval
+                # above. A self-contained turn naming a different
+                # object (monitor_product etc.) must NOT land here and
+                # rewrite the Gmail mission. Enter only for an email
+                # objective, or for a pronoun/object-less turn (no
+                # product/price/website entity in the objective and
+                # no monitor verb or product/price/website token in
+                # the raw text) such as "change it to 5 mins".
+                (_branch_objective is not None
+                 and _branch_objective.primary_intent
+                 in {"configure_email_polling", "monitor_inbox"})
+                or (
+                    _branch_objective is not None
+                    and not (_branch_objective.entities or {}).get("product")
+                    and not _branch_objective.target_url
+                    and not re.search(
+                        r"\b(?:monitor|watch|track|price|prices|flipkart|amazon|website|webpage|product|stock)\b",
+                        record.instruction, re.IGNORECASE)
+                )
             ):
                 # Chat-update fallback: "change it to 5 mins" /
                 # "only notify, don't delete" / "stop it" / "resume"

@@ -159,6 +159,7 @@ class BlockedKind(str, Enum):
     HUMAN_VERIFICATION = "human_verification"  # captcha / "verify you are human"
     ANTI_BOT = "anti_bot"                    # 403-with-challenge / "unusual traffic"
     RATE_LIMITED = "rate_limited"            # 429
+    NOT_FOUND = "not_found"                  # 404 — the page does not exist
 
 
 # Signals that mean "a human or a login is required" — the ladder
@@ -180,6 +181,7 @@ _BLOCKED_MARKERS: tuple[tuple[BlockedKind, re.Pattern[str]], ...] = (
 _BLOCKED_STATUS: dict[int, BlockedKind] = {
     401: BlockedKind.AUTH_REQUIRED,
     403: BlockedKind.ANTI_BOT,  # 403 alone is ambiguous; refined by body markers when present
+    404: BlockedKind.NOT_FOUND,  # Phase 2 item 2.2 (S4-09): a missing page is blocked, not a baseline
     429: BlockedKind.RATE_LIMITED,
 }
 

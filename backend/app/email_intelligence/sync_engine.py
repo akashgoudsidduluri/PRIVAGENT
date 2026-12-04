@@ -790,6 +790,63 @@ async def run_email_mission_tick(mission_id: str, db_path: Optional[str] = None)
                         db.add_message(conv_id, "agent", notif_text, evidence="email_notification", task_id=task_record.task_id, db_path=db_path)
                         db.touch_chat(conv_id, db_path=db_path)
 
+                    # Phase 2 item 2.12 (P2-24 / S7-9): route the
+                    # alert through the outbox too. The chat message
+                    # above is not a notification surface — no toast,
+                    # no feed row, no missed-event pull — so an alert
+                    # the user never opens the chat for is never
+                    # seen. The outbox row uses the 2.1 structured
+                    # alert shape (result_kind, status, checked_at,
+                    # email facts in diff_data); the dedup key makes
+                    # a re-tick a no-op (the get_email_notifications
+                    # check above is the in-process guard, the key is
+                    # the restart-proof one). No action_label/url:
+                    # there is no email deep-link route, and the
+                    # 2.19 rule says no action means no link — the
+                    # row still carries conversation_id so the
+                    # frontend routes it to the right chat. This
+                    # runs even when conv_id is None (the chat
+                    # message is skipped then, but the outbox is the
+                    # primary alert surface). All fields are already
+                    # redacted. Best-effort: the alert above already
+                    # landed, and a failure here must never break
+                    # the tick.
+                    try:
+                        from app.monitoring_scheduler import (
+                            broadcast_outbox_notification,
+                            post_outbox_notification,
+                        )
+
+                        _note_id = post_outbox_notification(
+                            "email_important_alert", mission_id,
+                            "Important email needs attention",
+                            f"From {neglect['sender']}: "
+                            f"{redact_email_pii(neglect['subject'])} — "
+                            f"{neglect['neglect_reason']}",
+                            diff_data={
+                                "message_id": email.id,
+                                "sender": neglect["sender"],
+                                "subject": redact_email_pii(
+                                    neglect["subject"]),
+                                "deadline": neglect.get("deadline"),
+                                "recommended_action": neglect.get(
+                                    "recommended_action"),
+                                "task_id": task_record.task_id,
+                            },
+                            conversation_id=conv_id,
+                            result_kind="email_alert",
+                            status="changed",
+                            checked_at=time.time(),
+                            dedup_key=f"email_alert:{mission_id}:{email.id}",
+                            db_path=db_path,
+                        )
+                        await broadcast_outbox_notification(
+                            _note_id, db_path=db_path)
+                    except Exception:
+                        logger.warning(
+                            "email alert outbox post failed for %s",
+                            email.id, exc_info=True)
+
     # 5. Finalize Mission State & Next Run
     now = time.time()
     freq = mission.get("frequency_seconds", 300)

@@ -41,6 +41,8 @@ class TaskIntent(str, Enum):
 class ResearchOperationType(str, Enum):
     NEW_RESEARCH = "NEW_RESEARCH"
     EXPORT_EXISTING_PACKAGE = "EXPORT_EXISTING_PACKAGE"
+    EXPORT_MONITORING_HISTORY = "EXPORT_MONITORING_HISTORY"
+    EXPORT_SCHEDULED_RUN = "EXPORT_SCHEDULED_RUN"
     REFINE_EXISTING_RESEARCH = "REFINE_EXISTING_RESEARCH"
     RESUME_EXISTING_MISSION = "RESUME_EXISTING_MISSION"
     NORMAL_CONVERSATION = "NORMAL_CONVERSATION"
@@ -754,6 +756,45 @@ PRIOR_RESEARCH_REF_RE = re.compile(
 )
 
 
+def detect_monitoring_export(
+    text: str,
+) -> Optional[tuple["ResearchOperationType", dict[str, Any], Optional[str]]]:
+    """A monitoring export directive (Phase 3, item 3.4), or None.
+
+    "export the monitoring history [for <mission>] [as xlsx/csv]"
+    and "export run <id> [of <job>] [as md/csv]" name STORED
+    monitoring data, not a research package — they route to the
+    monitoring-export builders, never to the research export sink.
+    The match itself lives in :mod:`app.objective` (shared with the
+    structured objective, so router and objective cannot disagree);
+    this wrapper only maps it onto an operation type + format.
+    """
+    if not text:
+        return None
+    try:
+        from .objective import (
+            _monitoring_history_export,
+            _scheduled_run_export,
+        )
+    except Exception:
+        return None
+    hist = _monitoring_history_export(text.strip())
+    if hist is not None:
+        return (
+            ResearchOperationType.EXPORT_MONITORING_HISTORY,
+            hist,
+            hist.get("format"),
+        )
+    run_exp = _scheduled_run_export(text.strip())
+    if run_exp is not None:
+        return (
+            ResearchOperationType.EXPORT_SCHEDULED_RUN,
+            run_exp,
+            run_exp.get("format"),
+        )
+    return None
+
+
 def is_prior_research_reference(text: str) -> bool:
     """True when the text is ONLY a reference to prior research (no new subject)."""
     if not text:
@@ -771,7 +812,14 @@ EXPORT_DIRECTIVE_PATTERN = re.compile(
     r"(?:(?:now|then|also|just)\s+)?"
     r"(?:(?:can|could|may)\s+(?:i|we)\s+(?:get|have|receive)|(?:i|we)\s+(?:want|need|would\s+like)|generate|create|export|save|compile|download|produce|make|render|output|convert|turn|give|format|put|send|prepare|provide)\s+"
     r"(?:(?:me\s+|us\s+)?(?:the\s+|this\s+|that\s+|my\s+|it\s+)?)?"
-    r"(?:previous\s+|prior\s+|current\s+|last\s+|collected\s+|above\s+)?(?:research\s+|analysis\s+|report\s+|findings\s+|results\s+|data\s+|it\s+|page\s+|content\s+|summary\s+)?\s*"
+    r"(?:previous\s+|prior\s+|current\s+|last\s+|collected\s+|above\s+)?"
+    # A named topic noun phrase ("export the FastAPI research as
+    # PDF", "export the solid state batteries analysis as pdf"):
+    # 1-3 words that are NOT a research/deliverable/format noun, so
+    # "export the research as PDF" still matches with zero topic
+    # words and a bare format word is never swallowed as a topic.
+    r"(?:(?!(?:research|analysis|report|findings|results|data|content|summary|page|pdf|docx|pptx|xlsx|csv|markdown|html|word|excel|powerpoint|presentation|slides?|slide\s*deck|spreadsheet|workbook|document|file|format)\b)[A-Za-z][A-Za-z0-9_+#.\-]*\s+){0,3}"
+    r"(?:research\s+|analysis\s+|report\s+|findings\s+|results\s+|data\s+|it\s+|page\s+|content\s+|summary\s+)?\s*"
     r"(?:(?:in|into|as|to|of)\s+)?"
     r"(?:(?:a|an|the)\s+)?"
     r"(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve|12)[- ](?:page|slide)s?\s+)?"
@@ -790,7 +838,7 @@ EXPORT_DIRECTIVE_PATTERN = re.compile(
     # noun behind ("give a pdf report about this research" decomposed
     # to the garbage query "research"), so the noun is part of the
     # clause.
-    r"(?:\s+(?:about|of|on|for)\s+(?:(?:this|that|it)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|the\s+(?:above|previous|prior|same)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?))?"
+    r"(?:\s+(?:about|of|on|for)\s+(?:(?:this|that|it)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|the\s+(?:above|previous|prior|same)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|(?:the\s+)?(?:previous\s+|prior\s+)?(?:[A-Za-z][A-Za-z0-9_+#.\-]*\s+){1,3}(?:research|report|analysis|findings|results|document|content|package)))?"
     # A "based on ... till now / so far" reference to the research done
     # so far ("generate pdf based on research till now", "based on till
     # now"): a pure reference to prior research, never a new subject.
@@ -900,7 +948,7 @@ def is_export_deliverable_directive(
         r"(?:(?:a|an|the)\s+)?"
         r"(pdf|docx|word(?:\s+doc(?:ument)?)?|pptx|powerpoint|presentation|slides?|slide\s*deck|xlsx|excel(?:\s+sheet)?|spreadsheet|workbook|csv|markdown|html|report|document)\b"
         r"(?:\s+(?:file|document|deck|sheet|format|report))?"
-        r"(?:\s+(?:about|of|on|for)\s+(?:(?:this|that|it)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|the\s+(?:above|previous|prior|same)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?))?"
+        r"(?:\s+(?:about|of|on|for)\s+(?:(?:this|that|it)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|the\s+(?:above|previous|prior|same)(?:\s+(?:topic|research|report|analysis|findings|results|document|content|package))?|(?:the\s+)?(?:previous\s+|prior\s+)?(?:[A-Za-z][A-Za-z0-9_+#.\-]*\s+){1,3}(?:research|report|analysis|findings|results|document|content|package)))?"
         r"(?:\s*,?\s*(?:that\s+)?(?:should\s+)?(?:include|with|having|add|containing)\s+[^\n]+)?"
         r"(?:\s+(?:(?:and|but)\s+)?(?:also\s+)?(?:add|include|with)\s+[^\n]+)?"
         r"(?:\s+(?:bro|man|dude|pls|please|for\s+me|thanks|thank\s+you|of\s+this|from\s+this|instead))?[!.\s]*$",
@@ -1978,6 +2026,26 @@ def _classify_intent_impl(
             intent=TaskIntent.NEW_BROWSER_TASK,
             confidence=0.97,
             reason="messaging send to a named recipient on a named channel",
+        )
+
+    # 5a2. Monitoring-history / scheduled-run exports (3.4): these
+    # name stored monitoring data, not a research package. They must
+    # be claimed BEFORE the pure-export directive below (step 5b),
+    # whose pattern also matches "export the monitoring history as
+    # xlsx" — without this order the history export would be routed
+    # to the research export sink and fail with "no prior research".
+    _mon_exp = detect_monitoring_export(text)
+    if _mon_exp is not None:
+        _mon_op, _mon_entities, _mon_fmt = _mon_exp
+        return IntentClassification(
+            intent=TaskIntent.NON_BROWSER,
+            confidence=0.98,
+            reason=f"instruction requests a monitoring export ({_mon_op.value})",
+            operation_type=_mon_op,
+            requested_format=_mon_fmt,
+            is_research=False,
+            research_topic=None,
+            deliverable_type=None,
         )
 
     # 5b. Check for pure deliverable export / compilation directive (e.g. "bro generate a pdf man", "export the previous analysis as a pdf")

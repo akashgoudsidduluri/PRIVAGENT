@@ -163,6 +163,29 @@ def _is_bare_continuation(instruction: str) -> bool:
     return text in _BARE_CONTINUATIONS
 
 
+def _has_retrieved_source(message: Any, working_memory: Any, history: Any) -> bool:
+    """Phase 2.4 (S3-F4): True when some source was retrieved for this
+    turn — a URL cited in the answer, sources in working memory, or a
+    history entry carrying a passed verification layer. Never raises;
+    malformed inputs simply count as no source."""
+    if isinstance(message, str) and ("http://" in message or "https://" in message):
+        return True
+    if isinstance(working_memory, dict):
+        if working_memory.get("sources"):
+            return True
+        pkg = working_memory.get("research_knowledge_package")
+        if isinstance(pkg, dict) and pkg.get("sources"):
+            return True
+        discovery = working_memory.get("autonomous_discovery")
+        if isinstance(discovery, dict) and discovery.get("candidate_sources"):
+            return True
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, dict) and (entry.get("verification") or {}).get("verified"):
+                return True
+    return False
+
+
 # Execution-failure markers produced by the agent loop itself. A summary
 # carrying any of these is an honest failure record, never a completion.
 _EXECUTION_FAILURE_MARKERS = (
@@ -1347,9 +1370,6 @@ def verify_task_completion(
         pkg_data = mem.get("research_knowledge_package") or {}
         sources = pkg_data.get("sources", {}) if isinstance(pkg_data, dict) else getattr(pkg_data, "sources", {})
 
-        # Stage 1: Discovery stage
-        discovery_verified = bool(mem.get("autonomous_discovery") or mem.get("specified_website"))
-
         # Stage 2: Collection stage - reject search results pages, verify independent sources
         from .research.collector import is_search_results_page
         substantive_sources = {}
@@ -1404,6 +1424,45 @@ def verify_task_completion(
                     if not fpath.exists() or fpath.stat().st_size == 0:
                         artifact_verified = False
                         artifact_reason = f"Deliverable {art.get('filename')} does not exist or is empty on disk."
+                        break
+                    # Phase 2.17 (S3-F5): existence/size is not proof
+                    # the file is usable — read it back through the
+                    # strict rendered-artifact gate (real reader,
+                    # content, at least one cited source domain). A
+                    # failed read-back fails the turn via the existing
+                    # enforcement block below.
+                    try:
+                        from .loop_research import verify_rendered_artifact
+
+                        fmt = (art.get("file_format") or "").lower().strip(" .")
+                        if not fmt:
+                            suffix = fpath.suffix.lower().lstrip(".")
+                            if suffix in ("pdf", "docx", "xlsx", "pptx"):
+                                fmt = suffix
+                            else:
+                                fmt = {"word": "docx", "excel": "xlsx", "report": "pdf"}.get(
+                                    (requested_fmt or "").lower().strip(), (requested_fmt or "").lower().strip()
+                                )
+                        pkg_obj = pkg_data
+                        if isinstance(pkg_data, dict):
+                            try:
+                                from .research.models import ResearchKnowledgePackage
+
+                                pkg_obj = ResearchKnowledgePackage.from_dict(pkg_data)
+                            except Exception:
+                                # Malformed package: fall back to the
+                                # raw dict — the domain check is then
+                                # skipped but the readability/length
+                                # check still runs.
+                                pkg_obj = pkg_data
+                        ok, detail = verify_rendered_artifact(str(fpath), fmt, pkg_obj)
+                        if not ok:
+                            artifact_verified = False
+                            artifact_reason = f"Deliverable {art.get('filename')} failed read-back: {detail}"
+                            break
+                    except Exception as exc:  # noqa: BLE001 — a read-back error fails the gate, by design
+                        artifact_verified = False
+                        artifact_reason = f"Deliverable {art.get('filename')} read-back error: {type(exc).__name__}"
                         break
 
         # Verification enforcement
@@ -1486,6 +1545,28 @@ def verify_task_completion(
                 )
 
     final_state = "completed" if candidate_state in ("completed", "running") else candidate_state
+
+    # Phase 2.4 (S3-F4): a fact-shaped turn must not be blessed as a
+    # verified completion on model knowledge alone. With a retrieved
+    # source it passes through as before; without one the answer is
+    # labelled explicitly as unverified model knowledge and
+    # is_verified=False. Non-fact conversational turns are untouched.
+    from .semantic_intent import is_fact_question
+
+    if is_fact_question(instruction) and not _has_retrieved_source(msg, working_memory, history):
+        labelled_msg = msg
+        if "unverified" not in msg.lower():
+            labelled_msg = (
+                f"{msg}\n\n(Answered from model knowledge, unverified — "
+                "no source was retrieved for this answer.)"
+            )
+        return VerificationResult(
+            state=final_state,
+            message=labelled_msg,
+            is_verified=False,
+            reason="Fact question answered without a retrieved source; labelled unverified, not verified.",
+        )
+
     return VerificationResult(
         state=final_state,
         message=msg,

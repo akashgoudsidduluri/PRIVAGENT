@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Callable, Optional
 
-from .monitor_check import _amount_from_text, _parse_amount, extract_visible
+from .monitor_check import _amount_from_text, _parse_amount, _VisibleTextParser, _walk_json_ld, extract_visible
 
 __all__ = [
     "extract_generalized",
@@ -232,11 +232,62 @@ def extract_price_from_ocr_text(text: str, *, product_name: str | None = None) -
 # ---------------------------------------------------------------------------
 
 _AVAILABILITY_MAP = {
-    "instock": "in_stock", "in stock": "in_stock", "available": "in_stock",
+    # 2.13: NEGATIVE phrases first — "unavailable" contains
+    # "available" as a substring, so a positives-first scan read
+    # "currently unavailable" as in_stock. Order: out_of_stock,
+    # preorder, then in_stock.
     "outofstock": "out_of_stock", "out of stock": "out_of_stock",
     "unavailable": "out_of_stock", "sold out": "out_of_stock",
     "preorder": "preorder", "pre-order": "preorder",
+    "instock": "in_stock", "in stock": "in_stock", "available": "in_stock",
 }
+
+
+def _availability_from_value(value: Any) -> str:
+    """Map a JSON-LD / meta availability value to a stock status.
+
+    Accepts schema.org URLs ("https://schema.org/OutOfStock"), bare
+    names ("InStock"), or dicts ({"@id": ...} / {"name": ...}).
+    Unknown values map to "unknown", never to in_stock.
+    """
+    if isinstance(value, dict):
+        value = value.get("@id") or value.get("name") or ""
+    if not isinstance(value, str) or not value.strip():
+        return "unknown"
+    lowered = value.strip().lower()
+    if any(p in lowered for p in ("outofstock", "out of stock", "unavailable", "sold out")):
+        return "out_of_stock"
+    if any(p in lowered for p in ("preorder", "pre-order")):
+        return "preorder"
+    if any(p in lowered for p in ("instock", "in stock", "available")):
+        return "in_stock"
+    return "unknown"
+
+
+def _json_ld_availability(parser: _VisibleTextParser) -> str:
+    """First definitive Offer availability in the page's JSON-LD."""
+    for doc in parser.ld_json:
+        nodes: list[dict[str, Any]] = []
+        _walk_json_ld(doc, nodes)
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            types = node.get("@type")
+            type_list = types if isinstance(types, list) else [types]
+            offers: Any = None
+            if "Offer" in type_list:
+                offers = node
+            elif "offers" in node:
+                offers = node.get("offers")
+            if offers is None:
+                continue
+            if isinstance(offers, list):
+                offers = offers[0] if offers else None
+            if isinstance(offers, dict) and "availability" in offers:
+                status = _availability_from_value(offers.get("availability"))
+                if status != "unknown":
+                    return status
+    return "unknown"
 
 
 def extract_stock_status(observation: dict[str, Any] | None, html_text: str | None = None) -> str:
@@ -244,23 +295,40 @@ def extract_stock_status(observation: dict[str, Any] | None, html_text: str | No
 
     Sources, in order: JSON-LD Offer ``availability`` (schema.org
     URL or name), ``og:availability`` / ``product:availability``
-    meta (captured by the base parser only when present in the
-    observation's price path — checked via the text fallback
-    otherwise), then the generic phrases "in stock" / "out of
-    stock" / "sold out" in the page's main text. No site selectors.
+    meta, then the generic phrases "in stock" / "out of stock" /
+    "sold out" in the page's main text (negatives first — a page
+    saying both "out of stock" and "in stock" is out of stock).
+    No site selectors.
     """
+    if html_text:
+        # 2.13: the JSON-LD + meta checks the docstring promised but
+        # the code never performed. The parser also yields the
+        # main-content text (extract_visible scopes "text" to
+        # <main>/<article> when present), so the phrase scan below is
+        # main-content scoped, not whole-page.
+        parser = _VisibleTextParser()
+        parser.feed(html_text)
+        parser.close()
+        status = _json_ld_availability(parser)
+        if status != "unknown":
+            return status
+        for key in ("og:availability", "product:availability"):
+            meta_val = parser.meta.get(key)
+            if meta_val:
+                status = _availability_from_value(meta_val)
+                if status != "unknown":
+                    return status
+        text = (parser.result().get("text") or "").lower()
+        for phrase, status in _AVAILABILITY_MAP.items():
+            if phrase in text:
+                return status
+        return "unknown"
     if isinstance(observation, dict):
         text = (observation.get("text") or "").lower()
         if text:
             for phrase, status in _AVAILABILITY_MAP.items():
                 if phrase in text:
                     return status
-    if html_text:
-        parsed = extract_visible(html_text)
-        text = (parsed.get("text") or "").lower()
-        for phrase, status in _AVAILABILITY_MAP.items():
-            if phrase in text:
-                return status
     return "unknown"
 
 
@@ -341,7 +409,8 @@ def extract_generalized(html_text: str, *, host: str | None = None,
             value, currency, leg = sorted(candidates, key=lambda c: c[0])[0]
             name = price_info.get("name") or observation.get("product_name")
             observation["price_info"] = {"price": value, "currency": currency,
-                                         "name": name, "source": leg}
+                                         "name": name, "source": leg,
+                                         "validated": name is not None}
             observation["price"] = value
             method = leg
 
@@ -351,7 +420,8 @@ def extract_generalized(html_text: str, *, host: str | None = None,
             name = price_info.get("name") or observation.get("product_name")
             observation["price_info"] = {"price": a11y["price"],
                                          "currency": a11y.get("currency"),
-                                         "name": name, "source": "accessibility"}
+                                         "name": name, "source": "accessibility",
+                                         "validated": name is not None}
             observation["price"] = a11y["price"]
             method = "accessibility"
 
@@ -362,7 +432,8 @@ def extract_generalized(html_text: str, *, host: str | None = None,
             name = price_info.get("name") or observation.get("product_name")
             observation["price_info"] = {"price": ocr_price["price"],
                                          "currency": ocr_price.get("currency"),
-                                         "name": name, "source": "ocr"}
+                                         "name": name, "source": "ocr",
+                                         "validated": name is not None}
             observation["price"] = ocr_price["price"]
             method = "ocr"
 

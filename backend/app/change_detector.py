@@ -349,7 +349,8 @@ def _triggered(condition: str, params: dict, before: dict, after: dict) -> tuple
 
 def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
                          task_id: str | None = None, observed_at: float | None = None,
-                         db_path: str | None = None) -> dict[str, Any] | None:
+                         db_path: str | None = None,
+                         baseline_only: bool = False) -> dict[str, Any] | None:
     now = time.time() if observed_at is None else observed_at
     # Stream A (§6): an observation with no usable content (empty
     # text, no elements, no structured price) is an extraction
@@ -468,8 +469,24 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
                 fire = bool(should_alert and not prev_met)
                 compound_verdict = 1 if should_alert else 0
             else:
+                # Phase 2 item 2.6 (P1-12 / S4-06): the baseline
+                # tick (or any unchanged tick) evaluates the legs
+                # against the state itself — the steady-state
+                # verdict — and stores it WITHOUT firing, so the
+                # next tick's prev_met check is meaningful. State
+                # legs (below_price, availability) read the current
+                # state; change legs (text_change, price_drop,
+                # new_listings, release) read False against an
+                # identical before/after. A compound whose legs were
+                # already met at baseline stores 1, so a later
+                # wobble-only tick stays silent; a compound not met
+                # at baseline stores 0, so a genuine transition
+                # into met fires.
+                baseline_met, _baseline_summary = _triggered(
+                    condition_type, condition_params, state, state)
                 should_alert, summary = False, "Unchanged"
                 fire = False
+                compound_verdict = 1 if baseline_met else 0
         elif changed:
             should_alert, summary = _triggered(condition_type, condition_params,
                                                before, state)
@@ -496,7 +513,13 @@ def evaluate_observation(mission_id: str, observation: dict[str, Any], *,
         if (fire and condition_type != "daily_price" and last_alert
                 and now - float(last_alert) < cooldown):
             fire = False
-        if fire:
+        # Phase 2 item 2.5 (P1-11 / S4-07, option B): a baseline
+        # evaluation stores the state but never fires — no event row
+        # and no last_alert_hash, so the first scheduled tick fires
+        # an already-satisfied below_price / daily_price exactly
+        # once (below_price dedups on alert_digest !=
+        # last_alert_hash, which stays NULL until that tick).
+        if fire and not baseline_only:
             event = {"id": str(uuid.uuid4()), "mission_id": mission_id, "task_id": task_id,
                      "detected_at": now, "title": row["title"], "summary": summary,
                      "diff_data": {"before": before.get("text", "")[:250], "after": state["text"][:250],

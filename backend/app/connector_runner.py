@@ -165,26 +165,47 @@ def _scrub_answer(text: str) -> str:
 
 
 def _gmail_search_answer(connector: Any, query: str, limit: int = 10) -> str:
-    summaries = connector.summarize_messages(query, limit=limit)
-    if not summaries:
+    # 2.16: fetch format="full" for the small returned set and parse
+    # the body locally — deadlines and interview details live in
+    # bodies, which snippets/metadata never show.
+    from .email_intelligence.sync_engine import parse_gmail_message_body
+
+    data = connector.list_messages(query, limit=limit)
+    messages = data.get("messages", []) if isinstance(data, dict) else []
+    if not messages:
         return (
             "No emails matched"
             + (f" '{query}'" if query else "")
             + " in your Gmail inbox."
         )
     lines = ["Here is what I found in your Gmail inbox:\n"]
-    for s in summaries[:10]:
-        frm = (s.get("from") or "(unknown sender)").strip()
-        subj = (s.get("subject") or "(no subject)").strip()
-        snip = (s.get("snippet") or "").strip()
+    processed = 0
+    for item in messages[:10]:
+        try:
+            msg = connector.get_message(item["id"], format="full")
+        except Exception:
+            continue
+        headers = {
+            h.get("name", "").lower(): h.get("value", "")
+            for h in msg.get("payload", {}).get("headers", [])
+        }
+        frm = (headers.get("from") or "(unknown sender)").strip()
+        subj = (headers.get("subject") or "(no subject)").strip()
+        body_text, _truncated = parse_gmail_message_body(msg)
+        excerpt = (body_text or msg.get("snippet") or "").strip()
         lines.append(f"• **{subj}** — from {frm}")
-        if snip:
-            lines.append(f"  {snip[:240]}")
-    lines.append(f"\n({len(summaries)} result(s) via the Gmail connector.)")
+        if excerpt:
+            lines.append(f"  {excerpt[:240]}")
+        processed += 1
+    lines.append(f"\n({processed} result(s) via the Gmail connector.)")
     return "\n".join(lines)
 
 
 def _gmail_list_answer(connector: Any, limit: int = 10) -> str:
+    # 2.16: fetch format="full" for the small returned set and parse
+    # the body locally (see _gmail_search_answer).
+    from .email_intelligence.sync_engine import parse_gmail_message_body
+
     data = connector.list_messages(query="", limit=limit)
     messages = data.get("messages", []) if isinstance(data, dict) else []
     if not messages:
@@ -192,7 +213,7 @@ def _gmail_list_answer(connector: Any, limit: int = 10) -> str:
     lines = ["Here is your Gmail inbox:\n"]
     for item in messages[:10]:
         try:
-            msg = connector.get_message(item["id"], format="metadata")
+            msg = connector.get_message(item["id"], format="full")
         except Exception:
             lines.append(f"• message {item.get('id', '?')} (could not load details)")
             continue
@@ -202,10 +223,11 @@ def _gmail_list_answer(connector: Any, limit: int = 10) -> str:
         }
         frm = (headers.get("from") or "(unknown sender)").strip()
         subj = (headers.get("subject") or "(no subject)").strip()
-        snip = (msg.get("snippet") or "").strip()
+        body_text, _truncated = parse_gmail_message_body(msg)
+        excerpt = (body_text or msg.get("snippet") or "").strip()
         lines.append(f"• **{subj}** — from {frm}")
-        if snip:
-            lines.append(f"  {snip[:240]}")
+        if excerpt:
+            lines.append(f"  {excerpt[:240]}")
     lines.append(f"\n({len(messages)} message(s) via the Gmail connector.)")
     return "\n".join(lines)
 

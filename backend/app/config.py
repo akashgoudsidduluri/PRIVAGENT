@@ -3,8 +3,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 _env_file = Path(__file__).resolve().parent.parent / ".env"
-load_dotenv(dotenv_path=_env_file, override=True)
-load_dotenv(override=True)
+# S5-F08: .env must NEVER override the process environment (override=False):
+# a production backend/.env used to clobber the test suite's pins (mock
+# provider, auth token, step/recall caps, DB path) at import time. Shell /
+# CI / conftest values win; .env only fills keys that are not already set.
+load_dotenv(dotenv_path=_env_file, override=False)
+load_dotenv(override=False)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")

@@ -133,7 +133,15 @@ def cancel_mission(mission_id: str):
 
 @router.post("/missions/{mission_id}/sync")
 async def force_sync_tick(mission_id: str):
-    """Trigger an immediate sync tick for the email mission."""
+    """Trigger an immediate sync tick for the email mission.
+
+    2.16: the mission's stored account_email is the EXPECTED account.
+    A live profile reporting a different address is an
+    account_mismatch — reported, never silently overwritten (and the
+    sync cursor is not reset, so the mission's sync position survives
+    a wrong-account connect). A mission with no stored address yet
+    adopts the live address on first sync.
+    """
     db.init_db()
     mission = db.get_email_mission(mission_id)
     if mission:
@@ -145,8 +153,17 @@ async def force_sync_tick(mission_id: str):
             if getattr(conn, "configured", False):
                 prof = conn.get_profile()
                 email_addr = prof.get("emailAddress") or prof.get("mail")
-                if email_addr and mission.get("account_email") != email_addr:
-                    db.update_email_mission(mission_id, {"account_email": email_addr, "sync_cursor": ""})
+                if email_addr:
+                    stored_email = mission.get("account_email")
+                    if not stored_email:
+                        db.update_email_mission(mission_id, {"account_email": email_addr})
+                    elif stored_email.lower() != email_addr.lower():
+                        return {
+                            "ok": False,
+                            "error": "account_mismatch",
+                            "expected_account": stored_email,
+                            "actual_account": email_addr,
+                        }
         except Exception:
             pass
     result = await run_email_mission_tick(mission_id)
