@@ -48,6 +48,15 @@ def _title_case_word(word: str) -> str:
         return word
     if core.upper() in TITLE_ACRONYMS:
         return f"{pre}{core.upper()}{post}"
+    if any(c.isdigit() for c in core) and any(c.isupper() for c in core):
+        # Model numbers / product codes ("3S", "M4", "S23", "B09HMK8K8L")
+        # are identifiers, not words — re-casing them corrupts the name
+        # ("MX Master 3S" must not become "Mx Master 3s").
+        return word
+    if core.isalpha() and core.isupper() and len(core) <= 2:
+        # Short initialisms ("MX", "TV") are initials, not shouting:
+        # the all-caps rule below is for long shouted words only.
+        return word
     # An all-caps word that is NOT a known acronym is shouting, not an
     # acronym: "QUANTUM MECHANICS AND AI" -> "Quantum Mechanics And AI".
     # (Known acronyms are handled by the branch above.)

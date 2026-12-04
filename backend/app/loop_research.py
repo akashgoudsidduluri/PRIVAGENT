@@ -117,7 +117,13 @@ def build_comparison_package(
     ))
     pkg.metadata["completed_sites"] = len(rows)
     pkg.metadata["pending_sites"] = sum(1 for s in sites.values() if s.get("status") != "completed")
-    return pkg
+    # Phase 3 (3.2): scrub the freshly built package before it is
+    # handed to any renderer — tracker facts (prices, links, variant
+    # text) can carry contact / credential-shaped values. The tracker
+    # itself is untouched; only the returned package is scrubbed.
+    from .research.artifact_privacy import scrub_package
+
+    return scrub_package(pkg)
 
 
 def verify_rendered_artifact(path: str, fmt: str, pkg: Any) -> tuple[bool, str]:
@@ -183,12 +189,53 @@ def verify_rendered_artifact(path: str, fmt: str, pkg: Any) -> tuple[bool, str]:
             return True, f"DOCX OK: {len(text.strip())} chars"
         if fmt == "pptx":
             from pptx import Presentation
+            from pptx.enum.shapes import MSO_SHAPE_TYPE
 
             prs = Presentation(str(p))
             if len(prs.slides) < 1:
                 return False, "PPTX has 0 slides"
-            return True, f"PPTX OK: {len(prs.slides)} slide(s)"
-        # csv / markdown / html: content + at least one source domain.
+            # 3.5 O1: PPTX read-back parity with DOCX/PDF — a deck
+            # with slides but no readable text (or no cited source)
+            # used to pass on slide count alone. Collect slide text
+            # (text frames + tables, recursing into groups) and apply
+            # the same bar: >=200 chars and >=1 package source domain.
+            parts: list[str] = []
+
+            def _collect_text(shape: Any) -> None:
+                if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                    for sub in shape.shapes:
+                        _collect_text(sub)
+                    return
+                if shape.has_text_frame:
+                    parts.append(shape.text_frame.text)
+                if shape.has_table:
+                    for row in shape.table.rows:
+                        for cell in row.cells:
+                            parts.append(cell.text)
+
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    _collect_text(shape)
+            text = "\n".join(parts)
+            if len(text.strip()) < 200:
+                return False, f"PPTX text too short ({len(text.strip())} chars)"
+            if domains and not any(d in text for d in domains):
+                return False, "PPTX cites none of the package sources"
+            return True, f"PPTX OK: {len(prs.slides)} slide(s), {len(text.strip())} chars"
+        # csv: a data export, not a narrative — it carries the table,
+        # never a source domain, so the domain bar below can never
+        # pass and every CSV deliverable was dropped at finalize
+        # (3.6: found by the acceptance tests). What makes a CSV
+        # usable is that it parses with a header + >=1 data row.
+        if fmt == "csv":
+            import csv as _csv
+
+            with open(p, newline="", encoding="utf-8-sig") as handle:
+                rows = list(_csv.reader(handle))
+            if len(rows) < 2 or not any(c.strip() for c in rows[0]):
+                return False, "CSV has no header + data rows"
+            return True, f"CSV OK: {len(rows) - 1} data row(s)"
+        # markdown / html / txt: content + at least one source domain.
         text = p.read_text(encoding="utf-8", errors="replace")
         if len(text.strip()) < 50:
             return False, f"{fmt.upper()} text too short ({len(text.strip())} chars)"
@@ -197,6 +244,133 @@ def verify_rendered_artifact(path: str, fmt: str, pkg: Any) -> tuple[bool, str]:
         return True, f"{fmt.upper()} OK: {len(text.strip())} chars"
     except Exception as exc:  # noqa: BLE001 — an unreadable file fails the gate, by design
         return False, f"{fmt.upper()} read-back failed: {type(exc).__name__}: {exc}"
+
+
+def _versioned_filename(stem: str, version: int, ext: str) -> str:
+    """3.3: rendered filenames carry their version (``report_v2.docx``)."""
+    return f"{stem}_v{version}{ext}"
+
+
+def _file_sha256_and_size(path: "Path") -> tuple[str, int]:
+    """sha256 + size of an artifact file, computed from disk.
+
+    3.5 O3: registration and download verify against these values.
+    A missing or empty file raises — it must never register as a
+    deliverable."""
+    import hashlib
+
+    if not path.is_file():
+        raise ValueError(f"artifact file missing: {path}")
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    if size == 0:
+        raise ValueError(f"artifact file empty: {path}")
+    return digest.hexdigest(), size
+
+
+def register_rendered_artifact(
+    *,
+    task_id: str,
+    conversation_id: str,
+    out_file: "Path",
+    file_format: str,
+    mime_type: str,
+    title: str,
+    summary: str,
+    metadata: dict[str, Any],
+    logical_key: str,
+    version: int,
+    parent_artifact_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    db_path: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    expected_size: Optional[int] = None,
+) -> dict[str, Any]:
+    """Register a freshly rendered file as a versioned artifact (3.3).
+
+    The row gets a fresh ``art_<uuid4hex>`` id, generated here and
+    honoured by :func:`app.db.save_artifact` (callers that supply an
+    id keep it); the file keeps the versioned name the render loop
+    wrote it under. The parent version — if any — is superseded
+    AFTER the new row saves, so a failed save never orphans the
+    chain: the old version simply stays live. If another render of
+    the same chain landed first (a concurrent run), the version is
+    bumped and the file is renamed to match before saving, so
+    filename and version can never disagree. The 3.2 choke point is
+    untouched: rendering (scrub + byte-scan) happens in
+    :func:`render_artifact` before this is called.
+
+    The record describing the rendered file is always returned —
+    even when the persistence layer returns nothing (e.g. stubbed
+    out): pre-3.3 the caller built the record itself and used the
+    save only as a side effect, so a rendered-and-verified
+    deliverable must never vanish into ``None`` just because the
+    save returned ``None``.
+    """
+    import os
+    import uuid
+
+    from . import db
+
+    current = db.get_current_artifact(
+        task_id, file_format, logical_key=logical_key, db_path=db_path
+    )
+    if (
+        current is not None
+        and current["artifact_id"] != parent_artifact_id
+        and current["version"] >= version
+    ):
+        version = current["version"] + 1
+        parent_artifact_id = current["artifact_id"]
+        stem = re.sub(r"_v\d+$", "", out_file.stem)
+        new_file = out_file.with_name(_versioned_filename(stem, version, out_file.suffix))
+        os.replace(out_file, new_file)
+        out_file = new_file
+    # 3.5 O3: verify at registration — the sha256 + size stored in
+    # the row are computed from the file on disk here, never trusted
+    # from the caller, and the file must exist and be non-empty. When
+    # the caller passes the hash/size it measured right after the
+    # read-back gate, a mismatch means the file changed between
+    # verification and registration: fail, register nothing.
+    actual_sha256, actual_size = _file_sha256_and_size(out_file)
+    if expected_sha256 is not None and expected_sha256 != actual_sha256:
+        raise ValueError(
+            f"artifact file changed between verification and registration "
+            f"(sha256 mismatch): {out_file.name}"
+        )
+    if expected_size is not None and expected_size != actual_size:
+        raise ValueError(
+            f"artifact file changed between verification and registration "
+            f"(size mismatch): {out_file.name}"
+        )
+    record = {
+        "artifact_id": f"art_{uuid.uuid4().hex}",
+        "task_id": task_id,
+        "conversation_id": conversation_id,
+        "filename": out_file.name,
+        "filepath": str(out_file),
+        "file_format": file_format,
+        "mime_type": mime_type,
+        "file_size_bytes": actual_size,
+        "title": title,
+        "summary": summary,
+        "sha256": actual_sha256,
+        "metadata": metadata,
+        "version": version,
+        "parent_artifact_id": parent_artifact_id,
+        "logical_key": logical_key,
+        "job_id": job_id,
+        "run_id": run_id,
+    }
+    row = db.save_artifact(record, db_path=db_path)
+    if row and parent_artifact_id:
+        db.supersede_artifact(parent_artifact_id, db_path=db_path)
+    return row or record
 
 
 def _finalize_research_artifacts(
@@ -479,6 +653,17 @@ def _finalize_research_artifacts(
         )
         if not _explicit:
             working_memory["artifact_not_requested"] = True
+            # Stream C (emergency patch, A-01): persist the package
+            # even when no file was requested — a completed research
+            # turn used to leave nothing stored, so a later export
+            # could never resolve it. Rendered artifacts stay
+            # explicit-only; only the package is saved here.
+            try:
+                from . import db as _db
+
+                _db.save_research_package(pkg.to_dict(), conversation_id or "default", task_id, status="completed")
+            except Exception:
+                pass
             return None
 
         # Determine requested deliverable formats (single or multiple).
@@ -522,14 +707,32 @@ def _finalize_research_artifacts(
             "md": (".md", "text/markdown; charset=utf-8"),
             "html": (".html", "text/html; charset=utf-8"),
             "htm": (".html", "text/html; charset=utf-8"),
+            "txt": (".txt", "text/plain; charset=utf-8"),
+            "text": (".txt", "text/plain; charset=utf-8"),
         }
 
         for fmt in formats_to_render:
             # formats_to_render is already canonical (see
             # detect_all_requested_formats above).
             canon_fmt = fmt
-            ext, mime = format_extensions.get(canon_fmt, (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
-            filename = f"{clean_slug}{ext}"
+            # 3.5 O2: no silent DOCX fallback here either — an
+            # unrecognised canonical format is recorded per-format
+            # instead of rendering the wrong file.
+            if canon_fmt not in format_extensions:
+                working_memory.setdefault("research_artifact_errors", []).append(
+                    {"format": canon_fmt, "error": f"unsupported deliverable format: {canon_fmt!r}"}
+                )
+                continue
+            ext, mime = format_extensions[canon_fmt]
+            # 3.3: versioned artifacts. The logical key groups every
+            # re-render of this task+format into one chain; the new
+            # file is named <slug>_v<n>.<ext> and the previous live
+            # version is superseded (file kept) at registration.
+            logical_key = f"{task_id}:{canon_fmt}"
+            _current = db.get_current_artifact(task_id, canon_fmt, logical_key=logical_key)
+            _version = (_current["version"] + 1) if _current else 1
+            _parent_id = _current["artifact_id"] if _current else None
+            filename = _versioned_filename(clean_slug, _version, ext)
             out_file = artifacts_dir / filename
 
             # R4-9: a renderer crash used to vanish silently (outer
@@ -563,19 +766,22 @@ def _finalize_research_artifacts(
                 )
                 continue
 
-            file_size = out_file.stat().st_size if out_file.exists() else 0
-            art_record = {
-                "artifact_id": f"art_{task_id}_{canon_fmt}",
-                "task_id": task_id,
-                "conversation_id": conversation_id or "default",
-                "filename": filename,
-                "filepath": str(out_file),
-                "file_format": canon_fmt,
-                "mime_type": mime,
-                "file_size_bytes": file_size,
-                "title": f"{pkg.topic.title} ({canon_fmt.upper()})",
-                "summary": f"Autonomous research deliverable in {canon_fmt.upper()} format.",
-                "metadata": {
+            # 3.3: versioned registration (fresh art_<uuid4hex> id,
+            # _v<n> filename, previous version superseded with its
+            # file kept) — see register_rendered_artifact.
+            # 3.5 O3: the hash/size measured here, right after the
+            # read-back gate, is what registration must match — a
+            # file changed after verification fails registration.
+            _verified_sha256, _verified_size = _file_sha256_and_size(out_file)
+            art_record = register_rendered_artifact(
+                task_id=task_id,
+                conversation_id=conversation_id or "default",
+                out_file=out_file,
+                file_format=canon_fmt,
+                mime_type=mime,
+                title=f"{pkg.topic.title} ({canon_fmt.upper()})",
+                summary=f"Autonomous research deliverable in {canon_fmt.upper()} format.",
+                metadata={
                     "sources_count": len(pkg.sources),
                     "claims_count": len(pkg.claims),
                     "tables_count": len(pkg.tables),
@@ -583,8 +789,14 @@ def _finalize_research_artifacts(
                     "read_back_verified": True,
                     "read_back_detail": verify_detail,
                 },
-            }
-            db.save_artifact(art_record)
+                logical_key=logical_key,
+                version=_version,
+                parent_artifact_id=_parent_id,
+                job_id=working_memory.get("job_id") or None,
+                run_id=task_id,
+                expected_sha256=_verified_sha256,
+                expected_size=_verified_size,
+            )
             generated_artifacts.append(art_record)
 
         working_memory["artifacts"] = generated_artifacts

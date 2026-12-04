@@ -162,7 +162,7 @@ class DocumentMetadata(BaseModel):
     target_format: str = "pdf"
     is_slides: bool = False
     author: str = "PrivAgent Autonomous Research Engine"
-    confidentiality: str = "Confidential & Verified Technical Intelligence"
+    confidentiality: str = "Confidential"
 
     model_config = {"populate_by_name": True}
 

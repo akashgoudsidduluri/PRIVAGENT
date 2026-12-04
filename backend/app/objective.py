@@ -92,6 +92,8 @@ INTENTS = frozenset({
     "mcp_task",
     "connector_task",
     "artifact_request",
+    "export_monitoring_history",
+    "export_scheduled_run",
     "conversational",
 })
 
@@ -149,6 +151,12 @@ COMPLETION_CRITERIA: dict[str, list[str]] = {
     "schedule_task": ["persisted job row with next_run_at and a receipt"],
     "update_schedule": ["the named job row actually updated in the DB, verified by re-read"],
     "cancel_schedule": ["the named job row actually cancelled in the DB, verified by re-read"],
+    "export_monitoring_history": [
+        "the history file exists, opens, and has one row per monitoring event",
+    ],
+    "export_scheduled_run": [
+        "the run-report file exists, opens, and names the run, its baseline and its verdict",
+    ],
     "configure_email_polling": [
         "the email polling setting row actually changed, verified by re-read",
         "must NOT fire for any monitor intent",
@@ -188,6 +196,8 @@ _TOOLS: dict[str, list[str]] = {
     "cancel_schedule": ["scheduling.create_job"],
     "browser_task": ["browser.navigate", "browser.observe"],
     "artifact_request": ["artifact.render_document"],
+    "export_monitoring_history": ["artifact.render_document"],
+    "export_scheduled_run": ["artifact.render_document"],
     "connector_task": [],
     "mcp_task": ["mcp_tool"],
     "memory_store": [],
@@ -214,6 +224,8 @@ _PERMISSIONS: dict[str, list[str]] = {
     "configure_email_polling": ["email.polling.configure"],
     "browser_task": ["browser.navigate"],
     "artifact_request": ["artifact.create"],
+    "export_monitoring_history": ["artifact.create"],
+    "export_scheduled_run": ["artifact.create"],
     "connector_task": ["connector.execute"],
     "mcp_task": ["mcp.execute"],
     "memory_store": ["memory.store"],
@@ -860,16 +872,18 @@ def _strip_schedule_clause(text: str) -> str:
         ),
         re.compile(
             r"\b(?:daily|every\s+day|everyday|every\s+(?:morning|afternoon|evening|night)|each\s+(?:morning|afternoon|evening|night))\b"
-            r"(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?",
+            r"(?:\s*(?:IST|UTC|GMT))?"
+            r"(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*(?:IST|UTC|GMT))?)?",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*(?:every\s+day|everyday|daily)\b",
+            r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*(?:IST|UTC|GMT))?"
+            r"\s*(?:every\s+day|everyday|daily)\b(?:\s*(?:IST|UTC|GMT))?",
             re.IGNORECASE,
         ),
         re.compile(
             r"\btomorrow\b(?:\s+(?:morning|afternoon|evening))?"
-            r"(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?",
+            r"(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*(?:IST|UTC|GMT))?)?",
             re.IGNORECASE,
         ),
     ):
@@ -1125,6 +1139,116 @@ _EXPORT_RE = re.compile(
     r"[^.\n]{0,40}?\b(?:previous|prior|last|above|this|that)\b",
     re.IGNORECASE,
 )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3, item 3.4: monitoring-history / scheduled-run exports.
+# These are NOT research exports: "export the monitoring history
+# for <mission>" and "export run <id> of <job>" name stored
+# monitoring data, not a research package. Both helpers return the
+# entities for the objective (mission/job/run ids + format), or
+# None when the instruction is not such an export. They are the
+# single definition shared by the precedence gate and the cascade,
+# so the two cannot drift apart (see the DETERMINISTIC_MISMATCH
+# tripwire in build_objective).
+#
+# The monitor-verb rule would otherwise claim these: "monitoring"
+# matches _MONITOR_VERB_RE, "watch" is a product noun, and "xlsx"
+# is a deliverable word — so the gate and the cascade both check
+# the export first and the monitor/research/export families never
+# claim an instruction these helpers match.
+# ---------------------------------------------------------------------------
+
+_EXPORT_VERB_RE = re.compile(
+    r"\b(?:export|download|save|generate|create|give(?:\s+me)?)\b",
+    re.IGNORECASE,
+)
+_UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+_OBSRUN_RE = re.compile(r"obsrun_[0-9a-f]+", re.IGNORECASE)
+
+
+def _export_format(t: str) -> Optional[str]:
+    m = re.search(r"\b(xlsx|excel|csv|md|markdown)\b", t, re.IGNORECASE)
+    if not m:
+        return None
+    word = m.group(1).lower()
+    return {"excel": "xlsx", "markdown": "md"}.get(word, word)
+
+
+def _monitoring_history_export(t: str) -> Optional[dict[str, Any]]:
+    """Entities for "export the monitoring/watch history [as xlsx]",
+    or None. A mission id (uuid / long hex token) is picked up when
+    present; without one the handler asks which mission to export."""
+    if not _EXPORT_VERB_RE.search(t):
+        return None
+    if not re.search(
+        r"\b(?:monitoring|watch)\b[^.\n]{0,40}?\b(?:history|events|event\s+log|alerts)\b",
+        t,
+        re.IGNORECASE,
+    ) and not re.search(
+        r"\bhistory\b[^.\n]{0,40}?\bof\b[^.\n]{0,40}?\b(?:monitoring|watch)\b",
+        t,
+        re.IGNORECASE,
+    ):
+        return None
+    entities: dict[str, Any] = {}
+    uuid_m = _UUID_RE.search(t)
+    if uuid_m:
+        entities["mission_id"] = uuid_m.group(0)
+    else:
+        id_m = re.search(
+            r"\b(?:mission|watch|monitor)\s+(?:id\s+)?([0-9a-f-]{8,})\b",
+            t,
+            re.IGNORECASE,
+        )
+        if id_m:
+            # A run token (obsrun_…) is never a mission id — a
+            # "history for run <id>" ask names a run, not a mission.
+            if not id_m.group(1).lower().startswith("obsrun_"):
+                entities["mission_id"] = id_m.group(1)
+    fmt = _export_format(t)
+    if fmt:
+        entities["format"] = fmt
+    return entities
+
+
+def _scheduled_run_export(t: str) -> Optional[dict[str, Any]]:
+    """Entities for "export run <id> [of/for <job>] [as md/csv]",
+    or None. The run id is an obsrun_ token or an explicit "run
+    <id>"; the job id follows "of/for <job>" when present."""
+    if not _EXPORT_VERB_RE.search(t):
+        return None
+    if not re.search(r"\brun\b", t, re.IGNORECASE):
+        return None
+    entities: dict[str, Any] = {}
+    obs_m = _OBSRUN_RE.search(t)
+    if obs_m:
+        entities["run_id"] = obs_m.group(0)
+    else:
+        run_m = re.search(
+            r"\brun\s+(?:id\s+)?([0-9a-f-]{8,})\b", t, re.IGNORECASE
+        )
+        if run_m:
+            entities["run_id"] = run_m.group(1)
+    if "run_id" not in entities:
+        return None
+    job_m = re.search(
+        r"\b(?:of|for)\s+(?:job\s+)?(?:id\s+)?([0-9a-f-]{8,})\b",
+        t,
+        re.IGNORECASE,
+    )
+    if job_m:
+        # A token identical to the run id is the run id repeated,
+        # not a job id — leave job_id missing so the handler asks.
+        if job_m.group(1) != entities["run_id"]:
+            entities["job_id"] = job_m.group(1)
+    fmt = _export_format(t)
+    if fmt:
+        entities["format"] = fmt
+    return entities
 
 
 # ---------------------------------------------------------------------------
@@ -1451,18 +1575,21 @@ def _deterministic_families(
             else "update_schedule"
         )
 
-    # §6. Monitor intents, classified by OBJECT.
-    monitor = _monitor_intent(
-        t,
-        product=product,
-        target_url=target_url,
-        has_email=has_email,
-        has_product=has_product,
-        has_website=has_website,
-        has_price=has_price,
-        condition=condition,
-        notify=notify,
-    )
+    # §6. Monitor intents, classified by OBJECT. A 3.4 export of
+    # stored monitoring data is never a new watch (see §8.5).
+    monitor = None
+    if _monitoring_history_export(t) is None and _scheduled_run_export(t) is None:
+        monitor = _monitor_intent(
+            t,
+            product=product,
+            target_url=target_url,
+            has_email=has_email,
+            has_product=has_product,
+            has_website=has_website,
+            has_price=has_price,
+            condition=condition,
+            notify=notify,
+        )
     if monitor is not None:
         families["monitor"] = monitor
 
@@ -1487,19 +1614,42 @@ def _deterministic_families(
     if _schedule_fires(t, monitor_fires=monitor is not None):
         families["schedule"] = "schedule_task"
 
+    # §8.5. Monitoring-history / scheduled-run exports (3.4). These
+    # own the instruction outright: the monitor, research and export
+    # families below never claim an instruction these match (a
+    # "monitoring history" ask contains a monitor verb, a "watch"
+    # product noun and an xlsx/csv deliverable word).
+    if _monitoring_history_export(t) is not None:
+        families["monitoring_history_export"] = "export_monitoring_history"
+    if _scheduled_run_export(t) is not None:
+        families["scheduled_run_export"] = "export_scheduled_run"
+
     # §9. Research / deliverable.
-    if _RESEARCH_WORD_RE.search(t) or (
+    if "monitoring_history_export" not in families and "scheduled_run_export" not in families and (_RESEARCH_WORD_RE.search(t) or (
         _DELIVERABLE_WORD_RE.search(t)
         and re.search(
             r"\b(?:prepare|create|generate|write|make|build|produce|export|need|want|give\s+me|research|compare)\b",
             t,
             re.IGNORECASE,
         )
-    ):
+    )):
         families["research"] = "research"
 
-    # §10. Export of existing work (no new topic).
-    if _EXPORT_RE.search(t) and not _RESEARCH_WORD_RE.search(t):
+    # §10. Export of existing work (no new topic). Stream C
+    # (emergency patch, S3-F1): the research word may be the OBJECT
+    # of the export verb ("export the FastAPI research as PDF"), so
+    # the old `not _RESEARCH_WORD_RE` exclusion is dropped; the
+    # inline alternative matches export-verb + [topic] + research
+    # noun + format. A bare new-subject ask ("generate a pdf about
+    # quantum mechanics") has no research noun before the format and
+    # still does not match here.
+    if "monitoring_history_export" not in families and "scheduled_run_export" not in families and (_EXPORT_RE.search(t) or re.search(
+        r"\b(?:generate|create|export|save|compile|download|produce|make|give)\b"
+        r"[^.\n]{0,80}?\b(?:research|analysis|report|findings|results)\b"
+        r"[^.\n]{0,30}?\b(?:pdf|docx|word|pptx|presentation|slides?|xlsx|excel|spreadsheet|csv|markdown|html|document)\b",
+        t,
+        re.IGNORECASE,
+    )):
         families["export"] = "artifact_request"
 
     # §10.5. One-off price check (Stream B): an immediate read, never
@@ -1987,6 +2137,28 @@ def _build_deterministic(
         verb = "cancel_schedule" if re.search(r"\b(?:cancel|delete|remove)\b", t, re.IGNORECASE) else "update_schedule"
         return _make_objective(raw, verb, references=references)
 
+    # 5.5. Monitoring-history / scheduled-run exports (3.4). These
+    # run BEFORE §6 (monitor) and §9 (research): a "monitoring
+    # history" ask contains a monitor verb and a "watch history"
+    # ask contains a product noun, so without this order the
+    # instruction would mint a watch or a research task instead of
+    # exporting stored history. The objective carries the ids the
+    # export builders need (mission_id / job_id / run_id / format).
+    _hist = _monitoring_history_export(t)
+    if _hist is not None:
+        return _make_objective(
+            raw, "export_monitoring_history",
+            entities=_hist, references=references,
+            missing=[] if "mission_id" in _hist else ["mission_id"],
+        )
+    _run_exp = _scheduled_run_export(t)
+    if _run_exp is not None:
+        return _make_objective(
+            raw, "export_scheduled_run",
+            entities=_run_exp, references=references,
+            missing=[] if "job_id" in _run_exp else ["job_id"],
+        )
+
     # 6. Monitor intents — classified by OBJECT (CONTRACTS4 §1).
     # An email noun with no product/website/price noun is an inbox
     # watch; a new-listing noun is a listings watch; a URL or website
@@ -2089,7 +2261,16 @@ def _build_deterministic(
         return obj
 
     # 10. Export of existing work (no new topic): an artifact request.
-    if _EXPORT_RE.search(t) and not _RESEARCH_WORD_RE.search(t):
+    # Stream C (emergency patch, S3-F1): same named-topic rule as §10
+    # in _deterministic_families — the research word may be the object
+    # of the export verb.
+    if _EXPORT_RE.search(t) or re.search(
+        r"\b(?:generate|create|export|save|compile|download|produce|make|give)\b"
+        r"[^.\n]{0,80}?\b(?:research|analysis|report|findings|results)\b"
+        r"[^.\n]{0,30}?\b(?:pdf|docx|word|pptx|presentation|slides?|xlsx|excel|spreadsheet|csv|markdown|html|document)\b",
+        t,
+        re.IGNORECASE,
+    ):
         return _make_objective(raw, "artifact_request", references=references, target_url=target_url)
 
     # 10.5. One-off price check (Stream B): "check the price of X" /

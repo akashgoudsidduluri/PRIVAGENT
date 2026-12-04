@@ -310,16 +310,63 @@ def validate_observation(observation: dict[str, Any] | None) -> tuple[bool, str,
     "change" (or hide one) on the next tick. Such an observation is
     an :data:`EXTRACTION_FAILURE`, and the caller must record the
     failure, never persist the state.
+
+    Phase 2 item 2.2 (P2-17 / S7-3/F3, S4-08/09): the price also
+    counts from ``price_info`` (raw fetch observations carry it
+    there, not top-level), a parsed ``page_title`` counts as usable
+    content (a title check on a minimal page), and error-page text
+    is rejected as a baseline — a leading HTTP status / error title
+    at any length, or an error phrase in a short (<500-char) text.
+    A long real article that merely mentions an error phrase is
+    not rejected. No minimum-length rule: 1-char text is a
+    legitimate change signal (see the note in the body).
+    Gateway draft (gemma-4-31b-it, p2-22) applied with two fixes:
+    the leading-status check uses a word-boundary regex, not
+    startswith (a page starting "4040 items" is not an error page),
+    and the draft's <3-char rule was dropped after Gate A showed
+    it breaks the detector's pinned 1-char change tests.
     """
     if not isinstance(observation, dict):
         return False, EXTRACTION_FAILURE, "observation is missing (no data returned)"
     text = str(observation.get("text") or "").strip()
     elements = observation.get("elements") or []
+    title = str(observation.get("page_title") or "").strip()
     price = observation.get("price")
-    if not text and not elements and price is None:
+    if price is None:
+        price_info = observation.get("price_info")
+        if isinstance(price_info, dict):
+            price = price_info.get("price")
+    if not text and not elements and price is None and not title:
         return False, EXTRACTION_FAILURE, (
             "observation carried no usable content "
             "(empty text, no elements, no structured price)")
+    # NOTE (2.2 Gate A): no minimum-length rule here. A 1-char text
+    # ("A" -> "B") is a legitimate change signal — the detector's
+    # own tests pin it — so short-but-real text stays valid at this
+    # layer. The "x"-as-baseline concern is handled where baselines
+    # are taken: a price condition with no price never verifies
+    # (orchestration baseline gate + _record_monitor_success gate),
+    # and error-page text is rejected below.
+    content_to_check = text if text else title
+    if content_to_check:
+        head = content_to_check[:120]
+        if re.search(r"^\s*(404|403|500|502|503|504)\b", head, re.IGNORECASE) \
+                or re.search(
+                    r"^\s*(page\s+not\s+found|not\s+found|forbidden|"
+                    r"access\s+denied|service\s+unavailable|bad\s+gateway|"
+                    r"gateway\s+timeout|internal\s+server\s+error)\b",
+                    head, re.IGNORECASE):
+            return False, EXTRACTION_FAILURE, (
+                "observation is an error page (detected by prefix)")
+        if len(content_to_check) < 500:
+            low = content_to_check.lower()
+            if any(phrase in low for phrase in (
+                    "404 not found", "page not found",
+                    "this page isn't available", "site can't be reached",
+                    "this site can't be reached", "access denied",
+                    "forbidden")):
+                return False, EXTRACTION_FAILURE, (
+                    "observation is an error page (detected by phrase)")
     return True, NO_CHANGE, ""
 
 

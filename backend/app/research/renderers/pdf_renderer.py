@@ -61,6 +61,8 @@ from .base import BaseRenderer
 class NumberedCanvas(canvas.Canvas):
     """Two-pass canvas to compute total pages and stamp running headers and footers."""
     doc_title: str = "PrivAgent Autonomous Research Report"
+    evidence_line: str = ""
+    evidence_short: str = ""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -87,7 +89,10 @@ class NumberedCanvas(canvas.Canvas):
         if self._pageNumber > 1:
             hdr_text = self.doc_title[:65] + ("..." if len(self.doc_title) > 65 else "")
             self.drawString(54, 11 * 72 - 36, hdr_text)
-            self.drawRightString(8.5 * 72 - 54, 11 * 72 - 36, "VERIFIED DELIVERABLE")
+            # 3.5 O5: honest evidence tier, not a blanket verified
+            # claim — at render time nothing has been read back yet;
+            # the header states how many sources were cited instead.
+            self.drawRightString(8.5 * 72 - 54, 11 * 72 - 36, self.evidence_short)
             self.setStrokeColor(colors.HexColor("#CBD5E1"))
             self.setLineWidth(0.5)
             self.line(54, 11 * 72 - 40, 8.5 * 72 - 54, 11 * 72 - 40)
@@ -96,7 +101,7 @@ class NumberedCanvas(canvas.Canvas):
         self.setStrokeColor(colors.HexColor("#CBD5E1"))
         self.setLineWidth(0.5)
         self.line(54, 45, 8.5 * 72 - 54, 45)
-        self.drawString(54, 32, "PrivAgent Autonomous Research Engine — Confidential & Verified")
+        self.drawString(54, 32, "PrivAgent Autonomous Research Engine — " + self.evidence_line)
         page_str = f"Page {self._pageNumber} of {page_count}"
         self.drawRightString(8.5 * 72 - 54, 32, page_str)
         self.restoreState()
@@ -124,6 +129,10 @@ class PdfRenderer(BaseRenderer):
 
         # Set canvas running header document title
         NumberedCanvas.doc_title = doc_plan.metadata.title or "PrivAgent Autonomous Research Report"
+        # 3.5 O5: honest evidence-tier lines for the running header
+        # (short) and footer (long) — see BaseRenderer.
+        NumberedCanvas.evidence_line = self.evidence_tier_line(pkg)
+        NumberedCanvas.evidence_short = self.evidence_tier_short(pkg)
 
 
         styles = getSampleStyleSheet()
@@ -494,7 +503,11 @@ class PdfRenderer(BaseRenderer):
                             tbl_data.append(row_cells)
 
                         col_w = 504.0 / max(len(t.headers), 1)
-                        rep_table = Table(tbl_data, colWidths=[col_w] * len(t.headers))
+                        # 3.6: repeat the header row when the table
+                        # splits across pages — without repeatRows the
+                        # header stays on page N while its rows flow
+                        # onto page N+1 with no column labels at all.
+                        rep_table = Table(tbl_data, colWidths=[col_w] * len(t.headers), repeatRows=1)
                         rep_table.setStyle(
                             TableStyle([
                                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
@@ -528,7 +541,10 @@ class PdfRenderer(BaseRenderer):
                                     Paragraph(f"<font color='#0284C7'>{src.url}</font>", body_style),
                                     Paragraph(f"{tier}", body_style),
                                 ])
-                            ref_table = Table(ref_rows, colWidths=[24, 180, 210, 90])
+                            # 3.6: repeat the header row when the
+                            # ledger splits across pages (same reason
+                            # as the data tables above).
+                            ref_table = Table(ref_rows, colWidths=[24, 180, 210, 90], repeatRows=1)
                             ref_table.setStyle(
                                 TableStyle([
                                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),

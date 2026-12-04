@@ -133,12 +133,15 @@ def load_working_context(chat_id: str, db_path: Optional[str] = None) -> Working
     """Load the working context for a chat; empty when none exists
     (or the stored blob is corrupt — a bad blob must never break a
     turn). Active watches are re-synced from the missions table so a
-    watch paused/cancelled through another path is reflected here."""
+    watch paused/cancelled through another path is reflected here.
+    2.15: stored data is Fernet-encrypted at rest; legacy plaintext
+    blobs pass through decrypt_text unchanged."""
     ctx = WorkingContext(chat_id=chat_id or "")
     if not chat_id:
         return ctx
     try:
         from . import db
+        from . import secrets as secrets_store
 
         db.init_db(db_path)
         with db.get_connection(db_path) as conn:
@@ -147,7 +150,8 @@ def load_working_context(chat_id: str, db_path: Optional[str] = None) -> Working
             ).fetchone()
         if row and row["data"]:
             try:
-                ctx = WorkingContext.from_dict(json.loads(row["data"]))
+                decrypted = secrets_store.decrypt_text(row["data"])
+                ctx = WorkingContext.from_dict(json.loads(decrypted))
                 ctx.chat_id = chat_id
             except (ValueError, TypeError, AttributeError):
                 ctx = WorkingContext(chat_id=chat_id)
@@ -166,7 +170,10 @@ def save_working_context(ctx: WorkingContext, db_path: Optional[str] = None) -> 
     Stream C: the blob is scrubbed with ``scrub_persistent`` BEFORE
     it is written — a card/OTP/phone/email that reached an entity
     label, a result title, or a watch detail must never persist
-    plaintext in ``working_context.data``. (``task_records`` needs
+    plaintext in ``working_context.data``. The scrubbed JSON is
+    then encrypted at rest (2.15, same treatment as the checkpoint
+    path in db.py); legacy plaintext rows still read.
+    (``task_records`` needs
     the same treatment at ``db.save_task_record`` — that file is
     owned by another stream; the exact patch is supplied separately
     at /tmp/streamC.patch and is NOT applied here.)
@@ -174,17 +181,19 @@ def save_working_context(ctx: WorkingContext, db_path: Optional[str] = None) -> 
     if not ctx.chat_id:
         return
     from . import db
+    from . import secrets as secrets_store
     from .privacy import scrub_persistent
 
     db.init_db(db_path)
     clean = scrub_persistent(ctx.to_dict())
+    encrypted_data = secrets_store.encrypt_text(json.dumps(clean))
     with db.get_connection(db_path) as conn:
         conn.execute(
             "INSERT INTO working_context (chat_id, data, updated_at)"
             " VALUES (?, ?, ?)"
             " ON CONFLICT(chat_id) DO UPDATE SET data=excluded.data,"
             " updated_at=excluded.updated_at",
-            (ctx.chat_id, json.dumps(clean), time.time()),
+            (ctx.chat_id, encrypted_data, time.time()),
         )
         conn.commit()
 

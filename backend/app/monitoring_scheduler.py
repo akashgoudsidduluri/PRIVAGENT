@@ -78,7 +78,21 @@ _STREAM_C_COLUMNS = {
     # origin, e.g. a pre-migration row or a monitor alert whose
     # mission lookup failed). The frontend drops frames whose chat
     # differs from the open chat; NULL still renders (back-compat).
-    "notification_outbox": [("conversation_id", "TEXT")],
+    # Phase 2 item 2.1 (P2-16 / S7-7/8): additive structured-result
+    # columns so the frontend renders from fields instead of parsing
+    # URLs out of prose. Old rows have NULLs and default safely.
+    "notification_outbox": [
+        ("conversation_id", "TEXT"),
+        ("result_kind", "TEXT"),
+        ("action_label", "TEXT"),
+        ("action_url", "TEXT"),
+        ("checked_at", "REAL"),
+        ("status", "TEXT"),
+        # Phase 2 item 2.10 (E3 / A-12): durable dedup key
+        # (job_id, run task_id). NULL on legacy rows; the partial
+        # unique index below is what enforces exactly-once.
+        ("dedup_key", "TEXT"),
+    ],
 }
 _SCHEMA_DONE: set[str | None] = set()
 
@@ -113,9 +127,14 @@ def ensure_stream_c_schema(db_path: str | None = None) -> None:
             title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
             diff_data TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
             delivered_at REAL, acknowledged INTEGER NOT NULL DEFAULT 0,
-            conversation_id TEXT
+            conversation_id TEXT, result_kind TEXT, action_label TEXT,
+            action_url TEXT, checked_at REAL, status TEXT, dedup_key TEXT
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unread ON notification_outbox(acknowledged, created_at DESC)")
+        # Phase 2 item 2.10 (E3 / A-12): durable exactly-once key.
+        # Partial index: legacy rows (dedup_key NULL) never collide.
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedup "
+                     "ON notification_outbox(dedup_key) WHERE dedup_key IS NOT NULL")
         for table, columns in _STREAM_C_COLUMNS.items():
             try:
                 existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -131,6 +150,20 @@ def post_outbox_notification(kind: str, ref_id: str, title: str, summary: str,
                              *, diff_data: dict | None = None,
                              conversation_id: str | None = None,
                              quiet: bool = False,
+                             # Phase 2 item 2.1: structured-result
+                             # columns (additive; None = old-style row).
+                             result_kind: str | None = None,
+                             action_label: str | None = None,
+                             action_url: str | None = None,
+                             checked_at: float | None = None,
+                             status: str | None = None,
+                             # Phase 2 item 2.10 (E3 / A-12): durable
+                             # exactly-once key. When given, a second
+                             # post with the same key is a no-op that
+                             # returns the FIRST row's id — the
+                             # in-memory _finalized_runs set is the
+                             # fast path, this is the restart-proof one.
+                             dedup_key: str | None = None,
                              db_path: str | None = None) -> str:
     """Persist a non-monitor notification (scheduled-job blocked, ...).
 
@@ -147,15 +180,41 @@ def post_outbox_notification(kind: str, ref_id: str, title: str, summary: str,
     now = time.time()
     note_id = str(uuid.uuid4())
     with db.get_connection(db_path) as conn:
+        if dedup_key is not None:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO notification_outbox
+                   (id, kind, ref_id, title, summary, diff_data, created_at,
+                    delivered_at, acknowledged, conversation_id,
+                    result_kind, action_label, action_url, checked_at, status,
+                    dedup_key)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (note_id, kind, ref_id, title, summary,
+                 json.dumps(diff_data or {}), now,
+                 now if quiet else None, 1 if quiet else 0,
+                 conversation_id or None,
+                 result_kind, action_label, action_url,
+                 checked_at if checked_at is not None else now, status,
+                 dedup_key),
+            )
+            if cur.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT id FROM notification_outbox WHERE dedup_key=?",
+                    (dedup_key,)).fetchone()
+                if existing is not None:
+                    return str(existing["id"])
+            return note_id
         conn.execute(
             """INSERT INTO notification_outbox
                (id, kind, ref_id, title, summary, diff_data, created_at,
-                delivered_at, acknowledged, conversation_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                delivered_at, acknowledged, conversation_id,
+                result_kind, action_label, action_url, checked_at, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (note_id, kind, ref_id, title, summary,
              json.dumps(diff_data or {}), now,
              now if quiet else None, 1 if quiet else 0,
-             conversation_id or None),
+             conversation_id or None,
+             result_kind, action_label, action_url,
+             checked_at if checked_at is not None else now, status),
         )
     return note_id
 
@@ -187,6 +246,13 @@ async def broadcast_outbox_notification(note_id: str, *, db_path: str | None = N
         "chat_id": row["conversation_id"] if "conversation_id" in row.keys() else None,
         "conversation_id": row["conversation_id"] if "conversation_id" in row.keys() else None,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(row["created_at"]))),
+        # Phase 2 item 2.1: structured-result fields for the frontend
+        # (absent/None on old rows — the frontend defaults safely).
+        "result_kind": row["result_kind"] if "result_kind" in row.keys() else None,
+        "action_label": row["action_label"] if "action_label" in row.keys() else None,
+        "action_url": row["action_url"] if "action_url" in row.keys() else None,
+        "checked_at": row["checked_at"] if "checked_at" in row.keys() else None,
+        "status": row["status"] if "status" in row.keys() else None,
     }
     for ws in list(hub.client_sockets):
         if getattr(ws, "client_state", None) == WebSocketState.DISCONNECTED or getattr(ws, "application_state", None) == WebSocketState.DISCONNECTED:
@@ -256,7 +322,9 @@ def list_unread_events(*, since: float | None = None, unread_only: bool = False,
             events.append(d)
         # Outbox rows (scheduled-job blocked, ...).
         query2 = ("SELECT id, kind, ref_id, title, summary, diff_data, created_at,"
-                  " delivered_at, acknowledged, conversation_id FROM notification_outbox")
+                  " delivered_at, acknowledged, conversation_id, result_kind,"
+                  " action_label, action_url, checked_at, status"
+                  " FROM notification_outbox")
         clauses2: list[str] = []
         params2: list = []
         if since is not None:
@@ -569,10 +637,33 @@ def _record_monitor_success(mission_id: str) -> None:
     # Stream A (§5): a tick that stored a real observation has a
     # verified baseline — even for watches created outside the
     # orchestration pipeline (which marks the baseline at creation).
+    # Phase 2 item 2.2 (S4-08): a price condition whose stored state
+    # has no price is NOT verified — the check succeeded, but a
+    # price-less baseline can never fire, so it stays pending. The
+    # failure counters above are still reset: the check itself ran.
     try:
         from .monitoring_spec import mark_baseline_verified
 
-        mark_baseline_verified(mission_id)
+        _verified = True
+        try:
+            with db.get_connection() as _conn:
+                _row = _conn.execute(
+                    "SELECT condition_type, last_state_json "
+                    "FROM monitoring_missions WHERE id=?",
+                    (mission_id,)).fetchone()
+            if _row is not None:
+                _cond = _row["condition_type"] or ""
+                if _cond in ("below_price", "price_drop", "daily_price",
+                             "percent_discount", "price_below"):
+                    _state = json.loads(_row["last_state_json"] or "{}") \
+                        if _row["last_state_json"] else {}
+                    if not isinstance(_state, dict) \
+                            or _state.get("price") is None:
+                        _verified = False
+        except Exception:
+            _verified = True
+        if _verified:
+            mark_baseline_verified(mission_id)
     except Exception:
         pass
 
@@ -895,8 +986,12 @@ async def execute_monitor(mission: dict, *, timeout_s: float | None = None,
         text = observation.get("pageText", "") if isinstance(observation, dict) else getattr(observation, "page_text", "")
         interactive = observation.get("interactive", []) if isinstance(observation, dict) else getattr(observation, "interactive", [])
         names = [str(el.get("name", "") if isinstance(el, dict) else getattr(el, "name", "")) for el in interactive]
-        _record_monitor_success(mission["id"])
+        # Phase 2 item 2.2 (S4-08): success is recorded AFTER the
+        # observation is evaluated, so _record_monitor_success reads
+        # the fresh stored state (with its price) when deciding
+        # whether the baseline is verified — not the previous tick's.
         event = evaluate_observation(mission["id"], {"text": text, "elements": names}, task_id=record.task_id)
+        _record_monitor_success(mission["id"])
         if event:
             await broadcast_event(event)
     except Exception as exc:

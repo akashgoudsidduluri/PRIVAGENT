@@ -590,10 +590,17 @@ def _domain(url: str) -> str:
 
 
 def render_job_spreadsheet(pkg: "ResearchKnowledgePackage", output_path: str) -> str:
-    """Render the job package to XLSX via the existing renderer."""
+    """Render the job package to XLSX via the existing renderer.
+
+    Phase 3 (3.2): a scrubbed copy is rendered — listing snippets
+    and claims can carry contact details from the source boards.
+    (``render_artifact`` scrubs again centrally; the copy here keeps
+    the XLSX path's scrub explicit and the source package untouched.)
+    """
+    from .artifact_privacy import scrub_package
     from .renderers import render_artifact
 
-    return render_artifact(pkg, "xlsx", output_path)
+    return render_artifact(scrub_package(pkg), "xlsx", output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -816,7 +823,14 @@ def run_job_discovery(profile: ResumeProfile, *, max_results: int = 25,
     import os as _os
     _os.makedirs(out_dir, exist_ok=True)
     out_path = _os.path.join(out_dir, filename)
-    render_job_spreadsheet(pkg, out_path)
+    # Phase 3 (3.2): a blocked render (publish-time credential scan)
+    # is an accurate failure, not a crash — no file is published and
+    # no artifact row is registered; the run reports the failure.
+    try:
+        render_job_spreadsheet(pkg, out_path)
+    except Exception as exc:  # noqa: BLE001 — reported in result["error"]
+        result["error"] = f"Spreadsheet render failed: {type(exc).__name__}: {exc}"
+        return result
     timings["render_s"] = round(time.monotonic() - t0 - timings["discover_s"] - timings["url_check_s"], 1)
     result["xlsx_path"] = out_path
     result["xlsx_filename"] = filename

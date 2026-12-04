@@ -144,9 +144,10 @@ _FORMAT_RES = [
     ("csv", re.compile(r"(?:\bcsv\b|\.csv\b)", re.IGNORECASE)),
     ("markdown", re.compile(r"(?:\bmarkdown\b|\.md\b)", re.IGNORECASE)),
     ("html", re.compile(r"(?:\bhtml\b|\bwebpage\b|\.html?\b)", re.IGNORECASE)),
+    ("txt", re.compile(r"(?:\btxt\b|\btext(?:\s+file)?\b|\.txt\b)", re.IGNORECASE)),
 ]
 # Canonical order for rendering: report formats first, then data.
-_FORMAT_ORDER = ["pdf", "docx", "pptx", "xlsx", "csv", "markdown", "html"]
+_FORMAT_ORDER = ["pdf", "docx", "pptx", "xlsx", "csv", "markdown", "html", "txt"]
 
 
 class StepBudget:
@@ -220,7 +221,8 @@ def detect_all_requested_formats(instruction: str, requested_format: str | None 
         canon = (requested_format or "").lower().strip(" .")
         alias = {"word": "docx", "doc": "docx", "report": "docx", "document": "docx",
                  "presentation": "pptx", "slides": "pptx", "ppt": "pptx",
-                 "excel": "xlsx", "spreadsheet": "xlsx", "xls": "xlsx"}
+                 "excel": "xlsx", "spreadsheet": "xlsx", "xls": "xlsx",
+                 "text": "txt", "md": "markdown", "htm": "html"}
         canon = alias.get(canon, canon)
         if canon in _FORMAT_ORDER and canon not in found:
             found.append(canon)

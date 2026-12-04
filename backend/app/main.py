@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -16,7 +18,7 @@ if sys.platform == "win32":
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.responses import RedirectResponse
@@ -87,6 +89,26 @@ async def _lifespan(app_instance):
         restore_servers()
     except Exception as exc:
         logger.warning("MCP server restore at startup failed (continuing): %s", exc)
+    # 3.5 O3: reconcile artifact orphans at startup — rows whose file
+    # is missing are marked ``missing``; files with no row are logged
+    # and kept. Best-effort and skipped under pytest (the reconciler
+    # itself is unit-tested against a temp DB + temp dir).
+    try:
+        from . import secrets as _secrets_for_pytest_check
+
+        if not _secrets_for_pytest_check.is_pytest():
+            from .artifact_reconcile import reconcile_artifact_orphans
+
+            _orphan_summary = reconcile_artifact_orphans(ARTIFACTS_DIR)
+            if _orphan_summary["marked_missing"] or _orphan_summary["unrowed_files"]:
+                logger.warning(
+                    "Artifact orphan reconciliation: %d row(s) marked missing, "
+                    "%d unrowed file(s) kept on disk",
+                    len(_orphan_summary["marked_missing"]),
+                    len(_orphan_summary["unrowed_files"]),
+                )
+    except Exception as exc:
+        logger.warning("Artifact orphan reconciliation failed (continuing): %s", exc)
     async with monitoring_lifespan(app_instance):
         # Task 9: the in-process scheduler for scheduled tasks. It is
         # best-effort (a restart re-claims due jobs from SQLite); a
@@ -286,9 +308,15 @@ async def configure_connector(provider: str, body: ConnectorConfigureInput) -> d
     # button never appeared.
     if body.client_id and body.client_secret:
         oauth_manager.set_credentials(provider, body.client_id, body.client_secret)
+    # 2.16: set when a connect reports a different account than the
+    # primary mission expects; returned to the caller, never a silent
+    # overwrite of the mission's expected account.
+    account_mismatch: dict[str, str] | None = None
     if body.access_token or body.refresh_token:
         oauth_manager.set_tokens(provider, access_token=body.access_token, refresh_token=body.refresh_token)
-        # Automatically update active email mission account email
+        # Automatically update active email mission account email —
+        # first connect only. A different live account is a mismatch,
+        # not a reason to re-point the mission at the wrong mailbox.
         try:
             conn = oauth_manager.connector("gmail" if provider == "google" else "outlook")
             if getattr(conn, "configured", False):
@@ -300,11 +328,23 @@ async def configure_connector(provider: str, body: ConnectorConfigureInput) -> d
                     missions = db.list_email_missions()
                     if missions:
                         primary = missions[0]
-                        db.update_email_mission(primary["id"], {"account_email": email_addr, "sync_cursor": "", "status": "active"})
-                        # Deactivate or clean up any redundant missions to avoid competing sync loops
-                        for m in missions[1:]:
-                            db.update_email_mission(m["id"], {"status": "paused"})
-                        asyncio.create_task(run_email_mission_tick(primary["id"]))
+                        stored_email = primary.get("account_email")
+                        if not stored_email:
+                            db.update_email_mission(primary["id"], {"account_email": email_addr, "sync_cursor": "", "status": "active"})
+                            # Deactivate or clean up any redundant missions to avoid competing sync loops
+                            for m in missions[1:]:
+                                db.update_email_mission(m["id"], {"status": "paused"})
+                            asyncio.create_task(run_email_mission_tick(primary["id"]))
+                        elif stored_email.lower() == email_addr.lower():
+                            db.update_email_mission(primary["id"], {"account_email": email_addr, "sync_cursor": "", "status": "active"})
+                            # Deactivate or clean up any redundant missions to avoid competing sync loops
+                            for m in missions[1:]:
+                                db.update_email_mission(m["id"], {"status": "paused"})
+                            asyncio.create_task(run_email_mission_tick(primary["id"]))
+                        else:
+                            account_mismatch = {"expected_account": stored_email, "actual_account": email_addr}
+                            logger.warning("Account mismatch for mission %s: expected %s, got %s",
+                                           primary["id"], stored_email, email_addr)
                     else:
                         new_m = db.create_email_mission(account_email=email_addr, provider="gmail" if provider == "google" else "outlook")
                         asyncio.create_task(run_email_mission_tick(new_m["id"]))
@@ -317,11 +357,14 @@ async def configure_connector(provider: str, body: ConnectorConfigureInput) -> d
             pass
     else:
         raise HTTPException(400, "Must provide accessToken, refreshToken, or (clientId and clientSecret)")
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "authorizationUrl": auth_url,
         "status": [item for item in oauth_manager.status() if item["provider"] == provider][0],
     }
+    if account_mismatch:
+        result["account_mismatch"] = account_mismatch
+    return result
 
 
 @app.get("/api/connectors/{provider}/callback")
@@ -1085,12 +1128,21 @@ async def delete_scheduled_job(job_id: str) -> dict[str, bool]:
 
 @app.post("/api/scheduled/{job_id}/run-now")
 async def run_scheduled_job_now(job_id: str) -> dict[str, Any]:
-    from .scheduler import get_job, start_job
+    from .scheduler import JobAlreadyRunning, get_job, start_job
 
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="scheduled job not found")
-    task_id, _task = start_job(job)
+    try:
+        task_id, _task = start_job(job)
+    except JobAlreadyRunning as exc:
+        # Phase 1.7 (S1-F6): a run is already in flight for this job
+        # — refuse the duplicate instead of executing twice.
+        detail: dict[str, Any] = {
+            "message": f"scheduled job {job_id} is already running"}
+        if exc.task_id:
+            detail["taskId"] = exc.task_id
+        raise HTTPException(status_code=409, detail=detail)
     record = hub.tasks.get(task_id)
     if record is not None:
         await hub.broadcast_progress(record)
@@ -1126,6 +1178,50 @@ async def update_scheduled_job(job_id: str, body: dict[str, Any]) -> dict[str, A
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _public_job(job)
+
+
+@app.get("/api/scheduled/{job_id}/runs")
+async def list_scheduled_job_runs(job_id: str) -> dict[str, Any]:
+    """Observation history for a scheduled job (Phase 2 item 2.11,
+    P2-25 / S7-5/10) — the series the watch card and the 2.20 charts
+    render from. Runs are oldest first; ``baseline`` is the earliest
+    run, never the latest and never a single stored state: a watch
+    that has never alerted still has a baseline (its first read).
+    A job with no runs yet returns an empty series and a null
+    baseline."""
+    from .scheduler import get_job
+
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="scheduled job not found")
+    runs = db.list_observation_runs(job_id)
+    return {"job_id": job_id, "baseline": runs[0] if runs else None,
+            "runs": runs}
+
+
+@app.get("/api/scheduled/{job_id}/runs/{run_id}/export")
+async def export_scheduled_job_run(
+    job_id: str, run_id: str, format: str = "md"
+) -> dict[str, Any]:
+    """Export ONE scheduled observation run as a versioned artifact
+    (Phase 3, item 3.4): a Markdown run report or a CSV field/value
+    report (run metadata, baseline vs current, condition verdict,
+    observation text/price). Published through the same atomic
+    versioned step as research artifacts — a re-export of the same
+    run+format becomes v(n+1) and supersedes v(n)."""
+    from .monitoring_export import ExportNotFoundError, export_scheduled_run
+
+    fmt = (format or "").lower().strip(".")
+    if fmt not in ("md", "csv"):
+        raise HTTPException(
+            status_code=422, detail="format must be md or csv for a run export"
+        )
+    try:
+        return export_scheduled_run(job_id, run_id, fmt)
+    except ExportNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -1243,6 +1339,65 @@ async def get_monitoring_mission(mission_id: str) -> dict[str, Any]:
     return mission
 
 
+def _parse_export_ts(raw: Optional[str], name: str) -> Optional[float]:
+    """A from/to query value: epoch seconds or ISO-8601, else 422."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{name} must be an epoch or ISO-8601 time",
+        ) from None
+
+
+@app.get("/api/monitoring/{mission_id}/history/export")
+async def export_monitoring_history_endpoint(
+    mission_id: str,
+    format: str = "xlsx",
+    from_: Optional[str] = Query(default=None, alias="from"),
+    to: Optional[str] = None,
+) -> dict[str, Any]:
+    """Export a monitoring mission's event history as a versioned
+    artifact (Phase 3, item 3.4): XLSX (one row per event) or CSV
+    (the same rows). Published through the same atomic versioned
+    step as research artifacts — a re-export of the same
+    mission+format becomes v(n+1) and supersedes v(n). Histories
+    over the row cap (5000) require a from/to window; without one
+    the export is refused with 422."""
+    from .monitoring_export import (
+        ExportNotFoundError,
+        HistoryTooLargeError,
+        export_monitoring_history,
+    )
+
+    fmt = (format or "").lower().strip(".")
+    if fmt not in ("xlsx", "csv"):
+        raise HTTPException(
+            status_code=422, detail="format must be xlsx or csv for a history export"
+        )
+    try:
+        return export_monitoring_history(
+            mission_id,
+            fmt,
+            from_ts=_parse_export_ts(from_, "from"),
+            to_ts=_parse_export_ts(to, "to"),
+        )
+    except ExportNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HistoryTooLargeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def _require(task_id: str):
     task = hub.tasks.get(task_id)
     if task is not None:
@@ -1335,6 +1490,34 @@ ARTIFACTS_DIR = (Path(__file__).resolve().parents[1] / "data" / "artifacts").res
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _verify_artifact_file(art: dict[str, Any], file_path: Path) -> None:
+    """3.5 O3: verify a file on disk against its artifact row before
+    serving it. The sha256 + size stored at registration (computed
+    from the file itself — see ``loop_research._file_sha256_and_size``)
+    must still match: a mismatch means the file was changed or
+    replaced after registration, and serving it would hand out bytes
+    no record vouches for. Raises HTTP 409; nothing is served.
+    Legacy rows with no stored hash skip the hash check; rows with
+    no stored size skip the size check."""
+    stored_size = int(art.get("file_size_bytes") or 0)
+    if stored_size and file_path.stat().st_size != stored_size:
+        raise HTTPException(
+            status_code=409,
+            detail="Artifact file on disk does not match its record (size changed)",
+        )
+    stored_sha = art.get("sha256")
+    if stored_sha:
+        digest = hashlib.sha256()
+        with file_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != stored_sha:
+            raise HTTPException(
+                status_code=409,
+                detail="Artifact file on disk does not match its record (content changed)",
+            )
+
+
 @app.get("/api/tasks/{task_id}/artifacts")
 async def get_task_artifacts(task_id: str) -> list[dict[str, Any]]:
     return db.list_task_artifacts(task_id)
@@ -1343,6 +1526,36 @@ async def get_task_artifacts(task_id: str) -> list[dict[str, Any]]:
 @app.get("/api/chats/{chat_id}/artifacts")
 async def get_chat_artifacts(chat_id: str) -> list[dict[str, Any]]:
     return db.list_conversation_artifacts(chat_id)
+
+
+@app.get("/api/artifacts")
+async def list_all_artifacts(
+    format: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    sort: str = "newest",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Global artifacts list (3.1): every deliverable in the workspace,
+    paged, filterable, and guaranteed live — rows whose file no longer
+    exists on disk are never returned or counted (see
+    ``db.list_artifacts``). ``sort`` is newest|oldest|name|size."""
+    try:
+        return db.list_artifacts(
+            file_format=format,
+            conversation_id=conversation_id,
+            job_id=job_id,
+            status=status,
+            q=q,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.get("/api/artifacts/{artifact_id}")
@@ -1370,12 +1583,63 @@ async def download_artifact(artifact_id: str) -> FileResponse:
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
+    # 3.5 O3: refuse to serve a file whose bytes no longer match its row.
+    _verify_artifact_file(art, file_path)
+
+    # 3.5 O4: the stored filename is interpolated into the
+    # Content-Disposition header — validate it with the same rules as
+    # the 3.3 PATCH rename before serving under it.
+    safe_name = _validated_disposition_filename(art)
+
     return FileResponse(
         path=str(file_path),
-        filename=art["filename"],
         media_type=art["mime_type"],
-        headers={"Content-Disposition": f'attachment; filename="{art["filename"]}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
+
+
+# 3.5 O4: MIME types the preview endpoint may serve inline. Everything
+# else — including text/html (never inline: an attacker-controlled
+# artifact rendered as a page in this origin could run script) and
+# the office formats browsers cannot render natively — is served as
+# an attachment. SVG is deliberately absent: it is scriptable XML.
+_PREVIEW_INLINE_MIME_ALLOWLIST = frozenset({
+    "application/pdf",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+})
+
+
+def _validated_disposition_filename(art: dict[str, Any]) -> str:
+    """Validate the stored filename before it is interpolated into a
+    Content-Disposition header (3.5 O4).
+
+    Reuses the 3.3 PATCH rename refusal rules — basename only, no
+    separators, no NUL — plus no CR, LF or double-quote (header /
+    CRLF injection). A bad stored name is REFUSED (422): the file is
+    never served under an unsafe name, and the raw name never reaches
+    a response header."""
+    name = str(art.get("filename") or "")
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or "\r" in name
+        or "\n" in name
+        or '"' in name
+        or Path(name).name != name
+        or name in (".", "..")
+    ):
+        raise HTTPException(
+            status_code=422, detail="Artifact filename is unsafe to serve"
+        )
+    return name
 
 
 @app.get("/api/artifacts/{artifact_id}/preview")
@@ -1395,12 +1659,368 @@ async def preview_artifact(artifact_id: str) -> FileResponse:
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
+    # 3.5 O3: same integrity check as download — a preview serves the
+    # same bytes, so a tampered file must not render either.
+    _verify_artifact_file(art, file_path)
+
+    # 3.5 O4: inline ONLY for the MIME allow-list; text/html (and
+    # everything not listed) is an attachment, so a rendered artifact
+    # can never execute script in this origin. CSP sandbox + nosniff
+    # apply to every preview response.
+    safe_name = _validated_disposition_filename(art)
+    mime = (art.get("mime_type") or "application/octet-stream").split(";")[0].strip().lower()
+    disposition = "inline" if mime in _PREVIEW_INLINE_MIME_ALLOWLIST else "attachment"
     return FileResponse(
         path=str(file_path),
-        filename=art["filename"],
         media_type=art["mime_type"],
-        headers={"Content-Disposition": f'inline; filename="{art["filename"]}"'},
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+            "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
+
+
+class ArtifactRenameInput(BaseModel):
+    """PATCH /api/artifacts/{id} body (3.3): rename only — a new
+    title and/or a new filename. Anything else (format, version,
+    status, logical key) is not renamable through this endpoint."""
+
+    title: Optional[str] = None
+    filename: Optional[str] = None
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync so a rename survives a crash.
+    Durability is best-effort (like the audit log's never-raise
+    rule): a failed fsync must not turn a completed rename into a
+    500 — the rename itself already happened via os.replace."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+class ArtifactReexportInput(BaseModel):
+    """POST /api/artifacts/{id}/re-export body (3.5 O2/O6): the target
+    format. Aliases are canonicalised; anything outside the supported
+    set is a 400, never a silent render in another format."""
+
+    format: str
+
+
+# 3.5 O2: canonical deliverable formats for re-export. Aliases map to
+# these; anything else is rejected with HTTP 400.
+_REEXPORT_FORMAT_ALIASES = {
+    "doc": "docx", "word": "docx", "document": "docx",
+    "ppt": "pptx", "presentation": "pptx", "slides": "pptx",
+    "xls": "xlsx", "excel": "xlsx", "spreadsheet": "xlsx",
+    "md": "markdown", "htm": "html", "text": "txt",
+}
+_REEXPORT_FORMATS = {
+    "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "pdf": (".pdf", "application/pdf"),
+    "pptx": (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    "xlsx": (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "csv": (".csv", "text/csv; charset=utf-8"),
+    "markdown": (".md", "text/markdown; charset=utf-8"),
+    "html": (".html", "text/html; charset=utf-8"),
+    "txt": (".txt", "text/plain; charset=utf-8"),
+}
+
+
+@app.post("/api/artifacts/{artifact_id}/re-export")
+async def reexport_artifact(artifact_id: str, payload: ArtifactReexportInput) -> dict[str, Any]:
+    """Re-render an artifact's stored research package in another
+    supported format (3.5 O2/O6).
+
+    The new file is a new version in the target format's chain
+    (``task_id:<format>``) via the same versioned registration as a
+    fresh render, so a re-export of the same format supersedes the
+    previous version. An unknown format returns HTTP 400; a missing
+    artifact or a task with no stored research package returns 404.
+    Rendering still goes through ``render_artifact`` (3.2 scrub +
+    byte-scan) and the read-back gate — a failed read-back is a 422,
+    not a registered artifact."""
+    from .loop_research import (
+        _file_sha256_and_size,
+        _versioned_filename,
+        register_rendered_artifact,
+        verify_rendered_artifact,
+    )
+    from .research.models import ResearchKnowledgePackage
+    from .research.renderers import render_artifact
+
+    raw_fmt = (payload.format or "").lower().strip(" .")
+    canon_fmt = _REEXPORT_FORMAT_ALIASES.get(raw_fmt, raw_fmt)
+    if canon_fmt not in _REEXPORT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unsupported deliverable format: {payload.format!r} "
+            f"(supported: {', '.join(sorted(_REEXPORT_FORMATS))})",
+        )
+    art = db.get_artifact(artifact_id)
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    pkg_row = db.get_latest_package_for_task(str(art.get("task_id") or ""))
+    if not pkg_row or not pkg_row.get("data"):
+        raise HTTPException(
+            status_code=404,
+            detail="No stored research package for this artifact's task — it cannot be re-exported",
+        )
+    try:
+        pkg = ResearchKnowledgePackage.from_dict(pkg_row["data"])
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Stored research package is unreadable: {exc}") from exc
+    task_id = str(art.get("task_id") or "")
+    logical_key = f"{task_id}:{canon_fmt}"
+    current = db.get_current_artifact(task_id, canon_fmt, logical_key=logical_key)
+    version = (current["version"] + 1) if current else 1
+    parent_id = current["artifact_id"] if current else None
+    ext, mime = _REEXPORT_FORMATS[canon_fmt]
+    clean_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", (pkg.topic.title or "Research_Report").strip())[:40] or "Research_Report"
+    artifacts_dir = ARTIFACTS_DIR / task_id
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    out_file = artifacts_dir / _versioned_filename(clean_slug, version, ext)
+    try:
+        render_artifact(pkg, canon_fmt, str(out_file))
+    except ValueError as exc:  # pragma: no cover — format validated above
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    verified, verify_detail = verify_rendered_artifact(str(out_file), canon_fmt, pkg)
+    if not verified:
+        out_file.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=f"read-back verification failed: {verify_detail}")
+    # 3.5 O3: hash/size measured right after the read-back gate —
+    # registration must match them.
+    _verified_sha256, _verified_size = _file_sha256_and_size(out_file)
+    record = register_rendered_artifact(
+        task_id=task_id,
+        conversation_id=str(art.get("conversation_id") or "default"),
+        out_file=out_file,
+        file_format=canon_fmt,
+        mime_type=mime,
+        title=f"{pkg.topic.title} ({canon_fmt.upper()})",
+        summary=f"Re-export of {art.get('filename')} in {canon_fmt.upper()} format.",
+        metadata={
+            "sources_count": len(pkg.sources),
+            "claims_count": len(pkg.claims),
+            "tables_count": len(pkg.tables),
+            "read_back_verified": True,
+            "read_back_detail": verify_detail,
+            "reexport_of": artifact_id,
+        },
+        logical_key=logical_key,
+        version=version,
+        parent_artifact_id=parent_id,
+        job_id=art.get("job_id") or None,
+        run_id=task_id,
+        expected_sha256=_verified_sha256,
+        expected_size=_verified_size,
+    )
+    return record
+
+
+@app.get("/api/artifacts/{artifact_id}/versions")
+async def get_artifact_versions(artifact_id: str) -> dict[str, Any]:
+    """Version history of one artifact's chain (3.5 O6): every row
+    sharing its logical key, newest first, superseded versions
+    included with their status. 404 when the artifact is unknown."""
+    versions = db.list_artifact_versions(artifact_id)
+    if versions is None:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    return {"artifact_id": artifact_id, "versions": versions}
+
+
+@app.get("/api/artifacts/by-task/{task_id}/{file_format}")
+async def get_artifact_by_format(
+    task_id: str, file_format: str, version: Optional[int] = None
+) -> dict[str, Any]:
+    """Resolve an artifact by (task_id, format, version) (3.3).
+
+    ``version`` omitted resolves the current version; an explicit
+    version resolves that version, superseded ones included, and a
+    pre-3.3 deterministic id (``art_<task>_<format>``) still
+    resolves as v1 — old references never go dangling."""
+    art = db.get_artifact_by_task_format_version(task_id, file_format, version)
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    return art
+
+
+@app.delete("/api/artifacts/{artifact_id}")
+async def delete_artifact_endpoint(artifact_id: str) -> dict[str, Any]:
+    """Delete an artifact's row AND its file together (3.3).
+
+    The tombstone is an ``artifact_deleted`` event in the
+    append-only, hash-chained audit log (``app.audit`` — the same
+    pattern as auth failures and confirmation decisions), readable
+    at GET /api/audit?event=artifact_deleted. No new audit table:
+    the log already is the tamper-evident record."""
+    art = db.get_artifact(artifact_id)
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    deleted = db.delete_artifact_and_file(artifact_id)
+    if deleted is None:  # pragma: no cover — row existed above
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    from .audit import append_event
+
+    append_event(
+        "artifact_deleted",
+        f"artifact {artifact_id} deleted "
+        f"(file {art.get('filename')!r}, version {art.get('version')})",
+        actor="operator",
+        task_id=art.get("task_id") or None,
+    )
+    return {
+        "deleted": artifact_id,
+        "filename": art.get("filename"),
+        "version": art.get("version"),
+        "file_deleted": bool(deleted.get("file_deleted")),
+        "audit_event": "artifact_deleted",
+    }
+
+
+@app.patch("/api/artifacts/{artifact_id}")
+async def rename_artifact_endpoint(
+    artifact_id: str, payload: ArtifactRenameInput
+) -> dict[str, Any]:
+    """Rename an artifact (3.3): new title and/or new filename.
+
+    The file move is atomic (``os.replace`` + directory fsync, the
+    same pattern as the cumulative writer) and the row update is
+    rolled back together with the file if either half fails, so a
+    rename can never leave the row pointing at the old name or the
+    file at a name the row does not know. The 3.2 byte-scan still
+    applies: the renamed file is scanned, and a hit rolls the
+    rename back instead of publishing a flagged file under a new
+    name. A superseded version cannot be renamed (409) — renaming
+    must not resurrect an old version — and the extension may not
+    change: a rename is not a reformat."""
+    from .privacy import classify_sensitivity, scrub_persistent, Sensitivity
+    from .research.artifact_privacy import (
+        ArtifactBlockedError,
+        check_rendered_artifact,
+    )
+
+    new_title = (payload.title or "").strip() or None
+    new_filename = (payload.filename or "").strip() or None
+    if new_title is None and new_filename is None:
+        raise HTTPException(status_code=422, detail="Nothing to rename: provide title and/or filename")
+    art = db.get_artifact(artifact_id)
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    if art.get("status") == "superseded":
+        raise HTTPException(
+            status_code=409, detail="Cannot rename a superseded artifact version"
+        )
+    if new_title is not None:
+        new_title = scrub_persistent(new_title)
+        if not new_title:
+            raise HTTPException(status_code=422, detail="Title is empty after sanitization")
+
+    current_filename = str(art.get("filename") or "")
+    src_path: Optional[Path] = None
+    dst_path: Optional[Path] = None
+    if new_filename is not None and new_filename != current_filename:
+        # Basename only: no separators, no dot-dots, no NUL.
+        if (
+            "/" in new_filename
+            or "\\" in new_filename
+            or "\x00" in new_filename
+            or Path(new_filename).name != new_filename
+            or new_filename in (".", "..")
+        ):
+            raise HTTPException(status_code=422, detail="Filename must be a plain file name")
+        if Path(new_filename).suffix.lower() != Path(current_filename).suffix.lower():
+            raise HTTPException(
+                status_code=422,
+                detail="Rename keeps the file format: the extension may not change",
+            )
+        if classify_sensitivity(new_filename) >= Sensitivity.RESTRICTED_PII:
+            raise HTTPException(
+                status_code=422, detail="Filename cannot contain credentials or PII"
+            )
+        src_path = Path(str(art.get("filepath") or "")).resolve()
+        try:
+            src_path.relative_to(ARTIFACTS_DIR)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Access denied: path traversal attempt")
+        if not src_path.exists() or not src_path.is_file():
+            raise HTTPException(status_code=404, detail="Artifact file not found on disk")
+        # A rename stays in the same directory: only the name
+        # changes, never the location.
+        dst_path = src_path.with_name(new_filename).resolve()
+        try:
+            dst_path.relative_to(ARTIFACTS_DIR)
+        except ValueError:  # pragma: no cover — basename check above
+            raise HTTPException(status_code=403, detail="Access denied: path traversal attempt")
+        if dst_path.exists():
+            raise HTTPException(status_code=409, detail="An artifact file with that name already exists")
+
+    moved = False
+    if dst_path is not None and src_path is not None:
+        os.replace(src_path, dst_path)
+        moved = True
+        _fsync_dir(ARTIFACTS_DIR)
+        # 3.2 byte-scan, applied to the renamed file: a rename must
+        # not become a way to publish a flagged file under a new
+        # name. Content is unchanged by a rename, so a hit means
+        # the file was already flagged — roll the rename back.
+        try:
+            check_rendered_artifact(str(dst_path))
+        except ArtifactBlockedError as exc:
+            os.replace(dst_path, src_path)
+            _fsync_dir(ARTIFACTS_DIR)
+            raise HTTPException(
+                status_code=422, detail=f"Renamed file failed the content safety scan: {exc}"
+            ) from exc
+        except Exception:
+            # Scan I/O failure, etc.: same rollback, real error kept.
+            os.replace(dst_path, src_path)
+            _fsync_dir(ARTIFACTS_DIR)
+            raise
+    try:
+        updated = db.rename_artifact(
+            artifact_id,
+            title=new_title,
+            filename=new_filename,
+            filepath=str(dst_path) if dst_path is not None else None,
+            file_size_bytes=dst_path.stat().st_size if dst_path is not None else None,
+        )
+    except ValueError as exc:
+        # Superseded in a race with the pre-check above.
+        if moved and dst_path is not None and src_path is not None:
+            os.replace(dst_path, src_path)
+            _fsync_dir(ARTIFACTS_DIR)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:  # pragma: no cover — row existed above
+        if moved and dst_path is not None and src_path is not None:
+            os.replace(dst_path, src_path)
+            _fsync_dir(ARTIFACTS_DIR)
+        raise HTTPException(status_code=404, detail="Artifact not found") from exc
+    except Exception:
+        # Gateway review (3.3): any other DB failure must roll the
+        # file move back too, or the row would point at a name the
+        # file no longer has. Re-raised, not masked: the real error
+        # belongs in the 500, not a generic message.
+        if moved and dst_path is not None and src_path is not None:
+            os.replace(dst_path, src_path)
+            _fsync_dir(ARTIFACTS_DIR)
+        raise
+    from .audit import append_event
+
+    append_event(
+        "artifact_renamed",
+        f"artifact {artifact_id} renamed to "
+        f"{(new_filename or current_filename)!r}",
+        actor="operator",
+        task_id=art.get("task_id") or None,
+    )
+    return updated
 
 
 # L1: the WebSocket subprotocol the browser clients offer alongside

@@ -183,6 +183,12 @@ class MarkdownRenderer(BaseRenderer):
         else:
             lines.append("*No external sources were consulted or cited for this deliverable. Findings are compiled from conversational context without verified external citations.*")
 
+        # 3.5 O5: honest evidence-tier footer (no blanket verified claim).
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+        lines.append(f"*{self.evidence_tier_line(pkg)}.*")
+
         content = "\n".join(lines)
         out_file.write_text(content, encoding="utf-8")
         return str(out_file)

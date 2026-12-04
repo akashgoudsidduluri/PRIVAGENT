@@ -180,6 +180,11 @@ _BOILERPLATE_TAGS = {"div", "section", "aside", "header", "footer", "nav", "ul",
 _PRICE_CLASS_RE = re.compile(r"(?:^|[-_ ])(?:price|selling[-_ ]?price|current[-_ ]?price|"
                              r"offer[-_ ]?price|sale[-_ ]?price|product[-_ ]?price)"
                              r"(?:$|[-_ ])", re.I)
+
+# 2.13: visible-text chars around the price closest to the <h1> that
+# count as the same price block (MRP + selling price). A cheaper
+# amount further away is another product's price, not this one's.
+_PRICE_BLOCK_WINDOW_CHARS = 200
 _CURRENCY_SYMBOLS = {"₹": "INR", "$": "USD", "£": "GBP", "€": "EUR"}
 _KNOWN_CURRENCIES = {"INR", "USD", "EUR", "GBP", "JPY", "AUD", "CAD"}
 _AMOUNT_RE = re.compile(r"([\d,]+(?:\.\d{1,2})?)")
@@ -297,8 +302,12 @@ class _VisibleTextParser(HTMLParser):
         self._micro_tag: str | None = None
         self._micro_parts: list[str] = []
         self._micro_currency: str | None = None
-        self.class_prices: list[tuple[float, str | None]] = []
+        self.class_prices: list[tuple[float, str | None, int]] = []
         self._price_stack: list[tuple[str, list[str]]] = []
+        # 2.13: document position of each price-classed amount and of
+        # the <h1> (visible-text char offsets), so the price-element
+        # leg can prefer the price closest to the product name.
+        self._h1_pos: int | None = None
 
     # -- helpers ----------------------------------------------------
     def _skipped(self) -> bool:
@@ -390,6 +399,7 @@ class _VisibleTextParser(HTMLParser):
             return
         if tag == "h1" and self._in_h1:
             self._in_h1 = False
+            self._h1_pos = self._text_len
         if self._micro_capture and tag == self._micro_tag:
             value, _ = _amount_from_text(" ".join(self._micro_parts))
             if value is not None:
@@ -400,7 +410,7 @@ class _VisibleTextParser(HTMLParser):
             _, parts = self._price_stack.pop()
             value, currency = _amount_from_text(" ".join(parts))
             if value is not None:
-                self.class_prices.append((value, currency))
+                self.class_prices.append((value, currency, self._text_len))
         if tag == "title" and self._name_tag == "title":
             # Title is prepended in result(); it is not a body node.
             self._name_tag = None
@@ -502,12 +512,34 @@ def extract_product_price(parser: _VisibleTextParser) -> dict[str, Any] | None:
                     "name": name or parser.meta.get("og:title"),
                     "source": "meta"}
     if parser.class_prices:
-        # Cheapest price-classed amount: a page that lists an MRP
-        # next to the selling price reports the selling price.
-        value, currency = sorted(parser.class_prices, key=lambda c: c[0])[0]
+        # 2.13: prefer the price closest to the product name (<h1>) —
+        # the cheapest amount on the page is often a related product
+        # or accessory, not the watched product. But an MRP printed
+        # next to the selling price is the SAME product's block, so
+        # the cheapest wins inside a small window around the closest
+        # price (the existing pinned behaviour: MRP ₹1,49,999 next to
+        # selling ₹1,29,999 still reports the selling price). No h1:
+        # fall back to the cheapest. A price with no name is returned
+        # flagged unvalidated (validated=False) so callers never
+        # silently trust a nameless amount.
+        if parser._h1_pos is not None:
+            closest = min(
+                parser.class_prices,
+                key=lambda c: (abs(c[2] - parser._h1_pos), c[0]))
+            block = [c for c in parser.class_prices
+                     if abs(c[2] - closest[2]) <= _PRICE_BLOCK_WINDOW_CHARS]
+            value, currency, _pos = min(block, key=lambda c: c[0])
+        else:
+            value, currency, _pos = sorted(parser.class_prices, key=lambda c: c[0])[0]
+        res_name = (
+            name or parser.meta.get("og:title")
+            or " ".join(" ".join(parser._h1_parts).split())
+            or " ".join(" ".join(parser._title_parts).split())
+            or None
+        )
         return {"price": value, "currency": currency,
-                "name": name or parser.meta.get("og:title"),
-                "source": "price-element"}
+                "name": res_name, "source": "price-element",
+                "validated": res_name is not None}
     if not name:
         name = parser.meta.get("og:title") or None
     title = " ".join(" ".join(parser._title_parts).split())

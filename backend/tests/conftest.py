@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import socket
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -44,6 +45,40 @@ os.environ["PRIVAGENT_LOCAL_TOKEN"] = TEST_TOKEN
 # ``app.config.PROVIDER_EXPLICIT_MOCK`` to False. Production (no such
 # env var) now raises ProviderUnavailable instead of silently mocking.
 os.environ["NAVIGATOR_PROVIDER"] = "mock"
+# PRIVAGENT_PLANNER is the operator-facing alias for NAVIGATOR_PROVIDER
+# and wins when set — pin it too, or a .env could flip the provider
+# through the alias alone.
+os.environ["PRIVAGENT_PLANNER"] = "mock"
+
+# S5-F08: pin the rest of the suite's invariants BEFORE any ``app``
+# import, so a production backend/.env can never clobber them at
+# import time (config.py loads .env with override=False, i.e. the
+# environment wins — these pins ARE the test environment).
+# Step / recall caps: the defaults the suite asserts on.
+os.environ["PRIVAGENT_MAX_STEPS"] = "50"
+os.environ["MAX_STEPS"] = "50"
+os.environ["PRIVAGENT_MAX_LONG_STEPS"] = "100"
+os.environ["PRIVAGENT_COMPACTION_EVERY_STEPS"] = "25"
+os.environ["PRIVAGENT_MEMORY_RECALL_FACTS"] = "5"
+os.environ["PRIVAGENT_MEMORY_RECALL_SKILLS"] = "2"
+os.environ["PRIVAGENT_MEMORY_RECALL_MAX_CHARS"] = "800"
+# DB path: the pytest test DB (the same path db.get_default_db_path()
+# returns under pytest when the var is unset) — a .env must never
+# redirect the suite at a production or otherwise wrong database.
+TEST_DB_PATH = str(
+    Path(__file__).resolve().parents[1] / "data" / "test_privagent.db"
+)
+os.environ["PRIVAGENT_DB_PATH"] = TEST_DB_PATH
+# LLM keys: the suite runs with no real keys — blank them so a .env
+# (or ambient shell) can never load a real-looking key into the suite.
+for _key_var in (
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "ANTSEED_API_KEY",
+    "DEEPAI_GATEWAY_KEY",
+    "CUSTOM_FALLBACK_API_KEY",
+):
+    os.environ[_key_var] = ""
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
@@ -85,6 +120,42 @@ def sandbox_resolver():
     return WebsiteResolver(resolver=stub_dns_resolver)
 
 from app.main import app  # noqa: E402  (env token must be set first)
+
+# S5-F08: re-assert the pins AFTER the app import. config.py reads
+# several of these once at import, and auth/db read the environment
+# at call time — so force the pinned values back onto both
+# os.environ and the config module attributes. A stray .env loaded by
+# any later import cannot flip the suite to a real provider, a
+# different auth token, different caps, or a different database.
+os.environ["PRIVAGENT_LOCAL_TOKEN"] = TEST_TOKEN
+os.environ["NAVIGATOR_PROVIDER"] = "mock"
+os.environ["PRIVAGENT_PLANNER"] = "mock"
+os.environ["PRIVAGENT_DB_PATH"] = TEST_DB_PATH
+os.environ["PRIVAGENT_MAX_STEPS"] = "50"
+os.environ["MAX_STEPS"] = "50"
+os.environ["PRIVAGENT_MAX_LONG_STEPS"] = "100"
+os.environ["PRIVAGENT_COMPACTION_EVERY_STEPS"] = "25"
+os.environ["PRIVAGENT_MEMORY_RECALL_FACTS"] = "5"
+os.environ["PRIVAGENT_MEMORY_RECALL_SKILLS"] = "2"
+os.environ["PRIVAGENT_MEMORY_RECALL_MAX_CHARS"] = "800"
+for _key_var in (
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "ANTSEED_API_KEY",
+    "DEEPAI_GATEWAY_KEY",
+    "CUSTOM_FALLBACK_API_KEY",
+):
+    os.environ[_key_var] = ""
+from app import config as _config  # noqa: E402
+
+_config.PROVIDER = "mock"
+_config.PROVIDER_EXPLICIT_MOCK = True
+_config.MAX_STEPS = 50
+_config.MAX_LONG_STEPS = 100
+_config.COMPACTION_EVERY_STEPS = 25
+_config.MEMORY_RECALL_FACTS = 5
+_config.MEMORY_RECALL_SKILLS = 2
+_config.MEMORY_RECALL_MAX_CHARS = 800
 
 
 @pytest.fixture

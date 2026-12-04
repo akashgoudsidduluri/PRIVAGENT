@@ -37,11 +37,15 @@ Rules enforced here (and only here):
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
+from urllib.parse import parse_qsl, urlsplit, urlunsplit, urlencode
 
 __all__ = [
     "TaskType",
@@ -56,6 +60,9 @@ __all__ = [
     "explicit_artifact_formats",
     "build_observation",
     "evaluate_observation_condition",
+    "StructuredResult",
+    "normalize_observation",
+    "render_presentation",
     "CANONICAL_CONDITION_TYPES",
     "CONDITION_KIND_ALIASES",
     "background_browser_decision",
@@ -489,6 +496,7 @@ class MonitoringObservation:
     ok: bool = False
     url: str | None = None
     title: str | None = None
+    page_title: str | None = None
     price: float | None = None
     currency: str | None = None
     product_name: str | None = None
@@ -510,6 +518,7 @@ class MonitoringObservation:
             "ok": self.ok,
             "url": self.url,
             "title": self.title,
+            "page_title": self.page_title,
             "price": self.price,
             "currency": self.currency,
             "product_name": self.product_name,
@@ -524,6 +533,403 @@ class MonitoringObservation:
             "reason": self.reason,
             "observed_at": self.observed_at,
         }
+
+
+# ---------------------------------------------------------------------------
+# StructuredResult normalizer (Phase 2 item 2.1, P2-16 / S7-4/12/13).
+#
+# REPORT.md §3 canonical shape: every execution path produces one
+# StructuredResult before anything is rendered, persisted, or
+# notified. Renderers read only ``presentation.*``; they never guess
+# a missing field from prose. The six validation rules live here,
+# in the normalizer, and nowhere else:
+#   (1) empty observation -> unavailable / ok=False / notify=False.
+#   (2) a CHANGE condition with no baseline is a baseline run:
+#       observed, met=None, notify=False — never a change alert.
+#       (State/digest/answer kinds are scoped out of (2) deliberately:
+#       a below_price baseline receipt, a daily_price digest and a
+#       title-check answer ARE the result the user asked for on the
+#       first run; silencing them would break the 2.5 first-tick
+#       firing and the Phase 1 title acceptance. What (2) forbids is
+#       a *change* alert with nothing to compare against.)
+#   (3) price only from the validated structured field; the first
+#       ₹-amount in prose is never a price; previous_price comes
+#       from the stored baseline only.
+#   (4) title only from the parsed page_title; the task display name
+#       is never substituted for it.
+#   (5) artifact non-null only when row + file both exist at notify
+#       time (a caller that passes no filepath attests the row
+#       exists; a filepath that names a missing file voids it).
+#   (6) notify=False results are still valid results — returned
+#       normally for quiet persistence, never dropped.
+# Gateway draft (gemma-4-31b-it, p2-21) was truncated at the token
+# cap before render_presentation; the design below follows it and
+# the rendering half is implemented by hand.
+# ---------------------------------------------------------------------------
+
+#: Change-detection kinds, for rule (2): without a baseline these
+#: can only baseline, never alert.
+_CHANGE_KINDS = frozenset({
+    "text_change", "price_drop", "new_listings", "release",
+    "availability", "compound",
+})
+
+#: State / digest / answer kinds, exempt from rule (2)'s silence:
+#: their first run IS the result (baseline receipt / digest / answer).
+_STATE_KINDS = frozenset({"below_price", "daily_price"})
+
+_TRACKING_PARAMS = {
+    "pid", "lid", "otracker", "iid", "ssid", "affid", "affextparam1",
+    "affextparam2", "fbclid", "gclid", "gclsrc", "msclkid", "mcid",
+    "yclid", "dclid", "vero_id", "vero_conv", "_ga", "ref", "tag",
+    "ascsubtag", "smid", "cmpid", "cid",
+}
+
+
+def _clean_tracking_url(url: str) -> str:
+    """Strip tracking params; the link stays usable, the tracker goes."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _TRACKING_PARAMS
+            and not k.lower().startswith("utm_")]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(kept), parts.fragment))
+
+
+def _host_label(url: str | None) -> str:
+    """Display name for a host: 'flipkart.com' -> 'Flipkart'."""
+    if not url:
+        return ""
+    try:
+        host = urlsplit(_clean_tracking_url(url)).hostname or ""
+    except ValueError:
+        return ""
+    bare = host[4:] if host.startswith("www.") else host
+    return bare.split(".")[0].title() if "." in bare else bare.title()
+
+
+def _host_display(url: str | None) -> str:
+    """'https://www.python.org/...' -> 'Python.org' (title-kind head)."""
+    if not url:
+        return ""
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    bare = host[4:] if host.startswith("www.") else host
+    if "." in bare:
+        first, rest = bare.split(".", 1)
+        return f"{first.title()}.{rest}"
+    return bare.title() if bare else ""
+
+
+def _condition_kind(condition: Any) -> str:
+    """Canonical kind string for a condition in any accepted shape."""
+    if isinstance(condition, dict):
+        kind = str(condition.get("condition_type") or condition.get("kind")
+                   or condition.get("type") or "")
+    elif isinstance(condition, str):
+        kind = condition
+    else:
+        return ""
+    return CONDITION_KIND_ALIASES.get(kind.lower(), kind.lower())
+
+
+@dataclass
+class StructuredResult:
+    """One validated structured result (REPORT.md §3 canonical shape).
+
+    Per-type fields are explicitly null when inapplicable — a
+    renderer must never guess a missing field from prose.
+    """
+
+    result_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    task_type: str = TaskType.OBSERVATION.value
+    kind: str = "generic"
+    status: str = "unavailable"
+    ok: bool = False
+    target: dict[str, Any] = field(default_factory=dict)
+    observed_at: float = field(default_factory=time.time)
+    values: dict[str, Any] = field(default_factory=dict)
+    baseline: dict[str, Any] | None = None
+    condition: dict[str, Any] | None = None
+    notify: bool = False
+    reason: str | None = None
+    evidence: dict[str, Any] = field(default_factory=dict)
+    artifact: dict[str, Any] | None = None
+    presentation: dict[str, Any] = field(default_factory=dict)
+    baseline_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "result_id": self.result_id,
+            "task_type": self.task_type,
+            "kind": self.kind,
+            "status": self.status,
+            "ok": self.ok,
+            "target": dict(self.target),
+            "observed_at": self.observed_at,
+            "values": dict(self.values),
+            "baseline": dict(self.baseline) if self.baseline else None,
+            "condition": dict(self.condition) if self.condition else None,
+            "notify": self.notify,
+            "reason": self.reason,
+            "evidence": dict(self.evidence),
+            "artifact": dict(self.artifact) if self.artifact else None,
+            "presentation": dict(self.presentation),
+            "baseline_run": self.baseline_run,
+        }
+
+
+def _coerce_observation(obs: Any) -> MonitoringObservation:
+    """Accept a MonitoringObservation or its to_dict() shape."""
+    if isinstance(obs, MonitoringObservation):
+        return obs
+    if isinstance(obs, dict):
+        known = {f for f in MonitoringObservation.__dataclass_fields__}
+        return MonitoringObservation(
+            **{k: v for k, v in obs.items() if k in known})
+    return MonitoringObservation()
+
+
+def normalize_observation(obs: Any, *,
+                          previous: dict[str, Any] | None = None,
+                          condition: Any = None,
+                          artifact: dict[str, Any] | None = None,
+                          display_name: str | None = None,
+                          title_label: str | None = None,
+                          kind_hint: str | None = None,
+                          url: str | None = None,
+                          ) -> StructuredResult:
+    """Validate one observation into a StructuredResult (rules 1–6).
+
+    ``previous`` is the stored baseline observation dict (or None on
+    a first run). ``condition`` defaults to the observation's own
+    condition. ``artifact`` is a candidate artifact row dict; rule
+    (5) voids it when its file is missing.
+    """
+    ob = _coerce_observation(obs)
+    cond = condition if condition is not None else ob.condition
+    kind_raw = _condition_kind(cond)
+    # Kind derivation: price wins (a price was observed); then the
+    # title kind (a title check with a parsed page title); then a
+    # change kind; anything else is generic.
+    if ob.price is not None:
+        kind = "price"
+    elif kind_hint == "title" and ob.page_title:
+        # The caller knows this run is a title check (objective
+        # names the title) and the parser produced a page title:
+        # the kind is title even when the observation carries no
+        # explicit condition (Phase 1 title records).
+        kind = "title"
+    elif kind_raw in ("", "text_change") and ob.page_title \
+            and (kind_raw == "" or previous is None):
+        # A title check: no condition at all, or the derived
+        # text_change on its baseline run (the answer IS the title).
+        # A later text_change run compares instead (website_change).
+        kind = "title"
+    elif kind_raw in _CHANGE_KINDS:
+        kind = "website_change"
+    elif kind_raw in _STATE_KINDS:
+        kind = "price" if kind_raw == "below_price" else "generic"
+    elif kind_raw:
+        kind = "generic"
+    else:
+        kind = "generic"
+    has_condition = bool(cond) and bool(kind_raw)
+    baseline_run = bool(has_condition and previous is None)
+    # Rule (3): previous price only from the stored baseline.
+    prev_price = None
+    if isinstance(previous, dict):
+        try:
+            prev_price = float(previous.get("price")) \
+                if previous.get("price") is not None else None
+        except (TypeError, ValueError):
+            prev_price = None
+    change_pct = None
+    if ob.price is not None and prev_price:
+        try:
+            change_pct = (float(ob.price) - prev_price) / prev_price * 100
+        except (TypeError, ValueError, ZeroDivisionError):
+            change_pct = None
+    # Rule (5): artifact non-null only when row + file both exist at
+    # notify time. No filepath -> the caller attests the row exists
+    # (legacy callers pass id+filename only); a filepath naming a
+    # missing file voids the artifact.
+    artifact_ok: dict[str, Any] | None = None
+    if artifact:
+        filepath = artifact.get("filepath")
+        if filepath:
+            artifact_ok = dict(artifact) if os.path.exists(filepath) else None
+        elif artifact.get("artifact_id"):
+            artifact_ok = dict(artifact)
+    # Rule (1): empty observation -> unavailable, never completed.
+    empty = (not (ob.text_excerpt or "").strip()
+             and not (ob.page_title or "").strip()
+             and ob.price is None)
+    # Rule (4): title only from the parsed page_title.
+    title = (ob.page_title or "").strip() or None
+    result = StructuredResult(
+        task_type=ob.task_type,
+        kind=kind,
+        status=ob.status,
+        ok=bool(ob.ok),
+        target={
+            "name": display_name or ob.product_name or title,
+            "url": ob.url or url,
+            "source": ob.source,
+            "site": ob.site,
+        },
+        observed_at=ob.observed_at,
+        values={
+            "title": title,
+            "price": ob.price,
+            "currency": ob.currency,
+            "previous_price": prev_price,
+            "change_pct": change_pct,
+            "text_excerpt": ob.text_excerpt,
+            "text_hash": ob.text_hash,
+        },
+        baseline=dict(previous) if isinstance(previous, dict) else None,
+        condition=({"type": kind_raw, "params": cond, "met": None}
+                   if has_condition else None),
+        notify=False,
+        reason=ob.reason,
+        evidence={
+            "retrieval_method": ob.source,
+            "rendered": bool(ob.rendered),
+            "attempts": None,
+        },
+        artifact=artifact_ok,
+        baseline_run=baseline_run,
+    )
+    if empty or not ob.ok:
+        result.status = "unavailable"
+        result.ok = False
+        result.reason = ob.reason or "no_data"
+        result.notify = False
+        if result.condition is not None:
+            result.condition["met"] = None
+        result.presentation = render_presentation(
+            result, title_label=title_label)
+        return result
+    if not has_condition:
+        # A one-off check with no condition: the observation IS the
+        # answer — it notifies.
+        result.status = "observed"
+        result.notify = True
+        result.presentation = render_presentation(
+            result, title_label=title_label)
+        return result
+    # Evaluate the condition against the baseline (or its absence).
+    # build_observation only evaluates when a previous exists, so a
+    # first run reaches here unevaluated — evaluate here so state
+    # kinds can fire their baseline receipt.
+    met, status, notify = evaluate_observation_condition(ob, cond, previous)
+    if baseline_run and kind == "website_change":
+        # Rule (2): a change condition with no baseline baselines —
+        # observed, met unknown, silent. Never a change alert. (A
+        # title answer / price-state receipt has kind "title" /
+        # "price" and is exempt — see the rule (2) note above.)
+        result.status = "observed"
+        result.notify = False
+        if result.condition is not None:
+            result.condition["met"] = None
+    elif baseline_run and kind == "title":
+        # The title answer IS the first run's result: it notifies
+        # (observed, met unknown — nothing to compare yet).
+        result.status = "observed"
+        result.notify = True
+        if result.condition is not None:
+            result.condition["met"] = None
+    else:
+        result.status = status
+        result.notify = bool(notify)
+        if result.condition is not None:
+            result.condition["met"] = met
+    result.presentation = render_presentation(
+        result, title_label=title_label)
+    return result
+
+
+def render_presentation(result: StructuredResult, *,
+                        title_label: str | None = None) -> dict[str, Any]:
+    """Human presentation for one StructuredResult (renderers only).
+
+    Returns ``{"alert_title", "alert_body", "action"}``. The body is
+    the full notification text — built from structured fields only.
+    No prose is sliced, no price is regexed out of text, no URL is
+    cut mid-token. ``action`` is a typed action dict or None.
+    """
+    values = result.values
+    target = result.target
+    url = target.get("url")
+    clean_url = _clean_tracking_url(url) if url else None
+    host = _host_label(url)
+    heading = (target.get("name") or "Scheduled job")
+    if isinstance(heading, str):
+        heading = heading[:80]
+    artifact = result.artifact
+    artifact_links = ""
+    action: dict[str, Any] | None = None
+    if artifact:
+        artifact_links = (
+            f" 📎 {artifact.get('filename')} "
+            f"(/api/artifacts/{artifact.get('artifact_id')}/download)")
+        action = {"label": "Open artifact", "kind": "artifact",
+                  "url": f"/api/artifacts/{artifact.get('artifact_id')}"
+                         f"/download"}
+    elif clean_url and result.kind in ("price", "title", "website_change"):
+        action = {"label": f"Open {host}" if host else "Open link",
+                  "kind": "url", "url": clean_url}
+    if result.kind == "price" and values.get("price") is not None:
+        cur = values["price"]
+        prev = values.get("previous_price")
+        pct = values.get("change_pct")
+        if prev is not None:
+            if cur != prev and pct is not None:
+                sign = "−" if pct < 0 else "+"
+                change = f" (was ₹{prev:,.0f}, {sign}{abs(pct):.0f}%)"
+            elif cur != prev:
+                change = f" (was ₹{prev:,.0f})"
+            else:
+                change = " (unchanged)"
+        else:
+            change = ""
+        cur_text = f"₹{cur:,.0f}"
+        link = f" Open {host} ↗ {clean_url}" if clean_url and host else ""
+        body = f"🔔 {heading} — {host}: {cur_text}{change}.{link}{artifact_links}" \
+            if host else f"🔔 {heading}: {cur_text}{change}.{artifact_links}"
+        return {"alert_title": f"{heading} — {host}" if host else heading,
+                "alert_body": body, "action": action}
+    if result.kind == "title" and values.get("title"):
+        label = title_label or "Title check"
+        host_disp = _host_display(url)
+        head = f"{host_disp} — {label}" if host_disp else label
+        body = f"🔔 {head} / Website title: {values['title']}{artifact_links}"
+        return {"alert_title": head, "alert_body": body, "action": action}
+    if result.status == "unavailable":
+        reason = result.reason or "no observation could be read"
+        body = f"🔔 {heading} — check unavailable: {reason}.{artifact_links}"
+        return {"alert_title": heading, "alert_body": body, "action": action}
+    if result.status == "changed":
+        detail = ""
+        if values.get("price") is not None:
+            detail = f" — now ₹{values['price']:g}"
+        body = f"🔔 {heading} changed{detail}.{artifact_links}"
+        return {"alert_title": heading, "alert_body": body, "action": action}
+    if result.status == "unchanged":
+        body = f"🔔 {heading} — no change.{artifact_links}"
+        return {"alert_title": heading, "alert_body": body, "action": action}
+    excerpt = (values.get("text_excerpt") or "").replace("\n", " ")
+    body = f"🔔 {heading} — completed."
+    if excerpt:
+        body += f" {excerpt}"
+    body += artifact_links
+    return {"alert_title": heading, "alert_body": body, "action": action}
 
 
 def browser_requirement_text() -> str:
@@ -543,6 +949,18 @@ def browser_requirement_text() -> str:
         "Start Chrome with the extension enabled and the check will "
         "run on its next tick."
     )
+
+
+def _normalise_text_for_hash(text: str) -> str:
+    """Whitespace-normalised text for ``text_hash`` (S7-3).
+
+    Mirrors the shape of ``change_detector._state`` (whitespace
+    collapsed, capped at 4000 chars) without its volatile-strip /
+    redaction, which live in the detector — this module is
+    stdlib-only and must not import it. Two reads of the same page
+    content hash identically even when the raw HTML spacing differs.
+    """
+    return re.sub(r"\s+", " ", (text or "").strip())[:4000]
 
 
 def build_observation(price_read: dict[str, Any] | None = None,
@@ -581,8 +999,32 @@ def build_observation(price_read: dict[str, Any] | None = None,
         obs.ok = True
         obs.title = obs.title or obs.product_name
     if observation is not None:
+        # Phase 2 item 2.2 (P2-17 / S7-3/F3): validate the raw
+        # observation like a watch tick does — error-page text and
+        # near-empty reads are not baselines and never become
+        # ok=True below. Lazy import: this module is stdlib-only at
+        # import time, and monitoring_spec imports only db.
+        _valid, _valid_kind, _valid_reason = True, None, None
+        try:
+            from .monitoring_spec import validate_observation
+
+            _valid, _valid_kind, _valid_reason = validate_observation(observation)
+        except Exception:
+            _valid, _valid_reason = True, None
         text = (observation.get("text") or "").strip()
         obs.text_excerpt = text[:500] if text else None
+        # S7-3: SHA-256 of the normalised text, stored on the
+        # observation so the next run can compare content by hash
+        # instead of by the 500-char excerpt.
+        if text:
+            obs.text_hash = hashlib.sha256(
+                _normalise_text_for_hash(text).encode()).hexdigest()
+        # The HTML <title> the parser already extracted — carried as
+        # its own field so notifications can name the page instead of
+        # the mangled task wording.
+        page_title = (observation.get("page_title") or "").strip()
+        if page_title:
+            obs.page_title = page_title
         price_info = observation.get("price_info") or {}
         if obs.price is None and price_info.get("price") is not None:
             obs.price = price_info.get("price")
@@ -592,13 +1034,41 @@ def build_observation(price_read: dict[str, Any] | None = None,
             obs.product_name = observation.get("product_name")
         obs.rendered = bool(observation.get("rendered", obs.rendered))
         obs.url = obs.url or observation.get("url")
-        obs.ok = True
+        # S1-F3/S7-3: an observation with no data is not a success.
+        # ok=True needs non-empty text or another validated field (a
+        # price from price_info, or the parsed page title); an
+        # explicit ok=False is respected too. No-data becomes
+        # unavailable with reason no_data — never "completed" on an
+        # empty read. A price read that already validated this
+        # observation is not invalidated by an empty text body.
+        if observation.get("ok") is False:
+            obs.ok = False
+            obs.reason = observation.get("reason") or "no_data"
+        elif text or obs.page_title or obs.price is not None:
+            obs.ok = True
+        elif not obs.ok:
+            obs.ok = False
+            obs.reason = observation.get("reason") or "no_data"
+        if not _valid and observation.get("ok") is not False:
+            # 2.2: an invalid observation (error page) is unavailable
+            # even when it carried text — the text was an error page,
+            # not the page. An explicitly failed observation keeps
+            # its own reason (1.8 pin), and the empty-content case
+            # keeps the canonical "no_data" reason (1.8 pin).
+            obs.ok = False
+            if "no usable content" in (_valid_reason or ""):
+                obs.reason = "no_data"
+            else:
+                obs.reason = _valid_reason or "no_data"
     if obs.ok:
         obs.status = "observed"
     else:
         obs.status = "unavailable"
         obs.reason = obs.reason or "no observation could be read"
-    if previous is not None:
+    if previous is not None and obs.ok:
+        # A no-data run has nothing to compare: it stays unavailable
+        # instead of being re-scored "unchanged" (and silenced) by
+        # the change evaluator.
         obs.condition_met, obs.status, obs.notify = \
             evaluate_observation_condition(obs, condition, previous)
     return obs
@@ -848,6 +1318,18 @@ def evaluate_observation_condition(obs: MonitoringObservation,
     elif isinstance(condition, str):
         kind = condition
     kind = CONDITION_KIND_ALIASES.get(kind.lower(), kind.lower())
+    # Gate C2: a top-level absolute_price condition (the shape
+    # build_objective produces for "watch the price ... below X")
+    # was never translated, so it fell through to "cannot evaluate"
+    # on every tick and a below-threshold watch never fired on the
+    # scheduled-job direct path. Translate exactly as
+    # monitoring_spec._spec_condition_absolute_price does: operator
+    # absent or below/"<"/"<="/"under" -> below_price; any other
+    # operator stays unknown (never a met).
+    if kind == "absolute_price":
+        op = str(params.get("operator") or "below").strip().lower()
+        if op in ("below", "<", "<=", "under"):
+            kind = "below_price"
     prev_price = (previous or {}).get("price")
     prev_text = (previous or {}).get("text_excerpt") or (previous or {}).get("text")
     if kind == "below_price":
@@ -882,7 +1364,13 @@ def evaluate_observation_condition(obs: MonitoringObservation,
         changed = False
         if obs.price is not None and prev_price is not None:
             changed = changed or float(obs.price) != float(prev_price)
-        if obs.text_excerpt is not None and prev_text is not None:
+        # S7-3: compare by text_hash when both runs recorded one
+        # (hash covers the full normalised text, not just the
+        # 500-char excerpt); fall back to the excerpt comparison.
+        prev_hash = (previous or {}).get("text_hash")
+        if obs.text_hash is not None and prev_hash is not None:
+            changed = changed or obs.text_hash != prev_hash
+        elif obs.text_excerpt is not None and prev_text is not None:
             changed = changed or obs.text_excerpt != prev_text
         if obs.price is None and prev_price is None and obs.text_excerpt is None:
             return None, "observed", False

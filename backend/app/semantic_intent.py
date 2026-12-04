@@ -520,6 +520,51 @@ def resolve_follow_up(text: str, context: Optional[dict[str, Any]] = None) -> Op
     product = follow.get("product")
     if not product:
         return None
+    # Emergency fix (audit S2-F6): gate the phantom-product
+    # extraction on the ORIGINAL text's objective and on the source
+    # of the extracted product. A product pulled from a Gmail-setup
+    # history turn ("scan my mails every 60 minutes ...") is a
+    # phantom: rewriting a Gmail interval change ("change it to
+    # 5 mins") as "change the watch for scan my mails ..." turns an
+    # email update into update_monitor. When the referent's source
+    # turn is an email-mission setup/inbox turn, when the product
+    # string itself is email phrasing, or when the original text
+    # classifies as an email intent on its own, there is no product
+    # follow-up to rewrite.
+    try:
+        from .email_intelligence.mission_setup import (
+            is_email_mission_setup_instruction,
+        )
+
+        _history = (context or {}).get("conversation_history") or []
+        if isinstance(_history, list):
+            for _msg in reversed(_history):
+                _content = ""
+                if isinstance(_msg, dict):
+                    if _msg.get("role") == "user":
+                        _content = str(_msg.get("content") or "")
+                elif isinstance(_msg, str):
+                    _content = _msg
+                if not _content.strip():
+                    continue
+                if is_email_mission_setup_instruction(_content):
+                    return None
+                break
+    except Exception:
+        pass
+    if re.search(r"\b(?:mail|mails|email|emails|inbox)\b", product, re.IGNORECASE):
+        return None
+    try:
+        from .objective import build_objective as _build_original_objective
+
+        _orig = _build_original_objective(raw, context={})
+        if _orig is not None and _orig.primary_intent in {
+            "configure_email_polling",
+            "monitor_inbox",
+        }:
+            return None
+    except Exception:
+        pass
     # Interval change: "and make it 5 minutes" / "change it to every 10 mins".
     if re.search(r"\b(?:make|change|update|switch)\b[^.\n]{0,30}?\b(?:it|that|this|them)\b", low):
         m = _INTERVAL_PHRASE_RE.search(low)

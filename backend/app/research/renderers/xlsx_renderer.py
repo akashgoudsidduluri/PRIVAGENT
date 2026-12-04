@@ -144,8 +144,15 @@ class XlsxRenderer(BaseRenderer):
         ws_sum["B8"] = len(pkg.claims)
         ws_sum["A9"] = "Comparison Tables"
         ws_sum["B9"] = len(pkg.tables)
+        # 3.6: the evidence-tier line (3.5 O5) — every other research
+        # format stamps it in a footer; the workbook had nowhere it
+        # appeared at all. Row 10 sits between the metadata block and
+        # the findings, so it reads as document metadata, not data.
+        ws_sum["A10"] = "Evidence tier"
+        ws_sum["B10"] = self.evidence_tier_line(pkg)
+        ws_sum["B10"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-        for r in range(4, 10):
+        for r in range(4, 11):
             ws_sum[f"A{r}"].font = BOLD_FONT
             ws_sum[f"A{r}"].fill = ALT_ROW_FILL
             ws_sum[f"A{r}"].border = CELL_BORDER

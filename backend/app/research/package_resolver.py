@@ -46,6 +46,80 @@ RECENCY_ANCHOR_PATTERNS = re.compile(
 )
 
 
+_TOPIC_NOISE_WORDS = {
+    "the", "a", "an", "and", "or", "in", "on", "of", "for", "with", "to",
+    "as", "is", "it", "this", "that", "these", "those", "my", "me", "us",
+    "you", "please", "pls", "bro", "man", "dude", "cant", "can", "could",
+    "would", "generate", "create", "export", "save", "compile", "download",
+    "produce", "make", "give", "render", "output", "convert", "turn",
+    "format", "put", "send", "prepare", "provide", "previous", "prior",
+    "last", "current", "above", "collected", "recent", "same", "report",
+    "analysis", "research", "pdf", "docx", "pptx", "xlsx", "csv", "word",
+    "excel", "powerpoint", "presentation", "slides", "slide", "deck",
+    "spreadsheet", "workbook", "markdown", "html", "document", "file",
+    "format", "content", "package", "topic", "findings", "results", "data",
+    "summary", "page", "about",
+}
+
+
+def _extract_named_export_topic(instruction: str) -> Optional[str]:
+    """The topic noun phrase of a named-topic export, or None.
+
+    Only words in the export's topic slot count: between the
+    determiner/recency and the research noun ("export the *FastAPI*
+    research as PDF"), or in the trailing about/of clause ("a pdf of
+    the *FastAPI* research"). Requirement words ("five pages", "more
+    images") and refinement subjects ("Add a comparison of JAX and
+    PyTorch") are never in that slot, so they never trigger the guard.
+    """
+    m = re.search(
+        r"\b(?:export|generate|create|save|compile|download|produce|make|give)\b"
+        r"[^.\n]{0,60}?\b(?:the|this|that|my)\s+(?:previous\s+|prior\s+)?"
+        r"((?:(?!(?:previous|prior|current|last|above|collected|research|analysis|report|findings|results|document|content|package)\b)[A-Za-z][A-Za-z0-9_+#.\-]*\s+){1,3})"
+        r"(?:research|analysis|report|findings|results|document|content|package)\b",
+        instruction or "",
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
+    m = re.search(
+        r"\b(?:pdf|docx|word|pptx|presentation|slides?|xlsx|excel|spreadsheet|csv|markdown|html|document)\b"
+        r"[^.\n]{0,40}?\b(?:about|of|on|for)\s+(?:the\s+)?(?:previous\s+|prior\s+)?"
+        r"((?:(?!(?:previous|prior|current|last|above|collected|research|analysis|report|findings|results|document|content|package)\b)[A-Za-z][A-Za-z0-9_+#.\-]*\s+){1,3})"
+        r"(?:research|analysis|report|findings|results|document|content|package)\b",
+        instruction or "",
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def _named_topic_mismatch(instruction: str, package: dict[str, Any]) -> bool:
+    """True when the instruction names a topic that the package is not about.
+
+    Only a topic in the export's topic slot counts (see
+    :func:`_extract_named_export_topic`); a bare "previous research"
+    export or a refinement names no topic and never mismatches.
+    """
+    topic = _extract_named_export_topic(instruction)
+    if not topic:
+        return False
+    topic_words = [w for w in re.findall(r"[a-zA-Z0-9]+", topic.lower()) if len(w) > 3]
+    if not topic_words:
+        return False
+    title_words = set(re.findall(r"[a-zA-Z0-9]+", package.get("topic_title", "").lower())) - _TOPIC_NOISE_WORDS
+    for tw in topic_words:
+        tstem = tw[:-3] if tw.endswith("ies") else (tw[:-1] if tw.endswith("s") else tw)
+        for title_w in title_words:
+            if len(title_w) <= 3:
+                continue
+            stem = title_w[:-3] if title_w.endswith("ies") else (title_w[:-1] if title_w.endswith("s") else title_w)
+            if tw == title_w or tstem == stem or (len(stem) >= 4 and stem in tw) or (len(tstem) >= 4 and tstem in title_w):
+                return False
+    return True
+
+
 def resolve_target_package(
     chat_id: Optional[str],
     instruction: str,
@@ -146,7 +220,7 @@ def resolve_target_package(
                     "conversation_id": chat_id or "default",
                     "task_id": "synth",
                     "topic_title": title,
-                    "status": "completed",
+                    "status": "synthesised",
                     "data": {
                         "package_id": f"pkg_synth_{chat_id or 'default'}",
                         "topic": {
@@ -174,6 +248,15 @@ def resolve_target_package(
 
     # Case B: Exactly 1 package found
     if len(candidates) == 1:
+        # Explicit-new-subject guard (Stream C, S3-F1): a named topic
+        # that matches no stored package must never silently export
+        # the one package in the chat — it falls through to
+        # disambiguation / new research instead.
+        if _named_topic_mismatch(instruction, candidates[0]):
+            return PackageResolutionResult(
+                package=None,
+                resolution_reason="named_topic_no_match",
+            )
         return PackageResolutionResult(
             package=candidates[0],
             resolution_reason="single_persisted_package",

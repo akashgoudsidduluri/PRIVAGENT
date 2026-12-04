@@ -66,10 +66,18 @@ def test_artifact_api_endpoints():
         assert 'attachment; filename="Research_Summary.docx"' in res_dl.headers.get("Content-Disposition", "")
 
         # 5. Preview endpoint
+        # 3.5 O4 (deliberate change — this assertion pinned the old
+        # behaviour): a DOCX is NOT on the preview inline allow-list,
+        # so preview is now an attachment (like download), with CSP
+        # sandbox + nosniff on every preview response. Inline is
+        # reserved for pdf / plain text / csv / markdown / raster
+        # images (see test_phase3_35_o4_safe_preview.py).
         res_prev = client.get(f"/api/artifacts/{art_id}/preview")
         assert res_prev.status_code == 200
         assert res_prev.content == b"TEST_DOCX_PAYLOAD_CONTENT_BYTES"
-        assert 'inline; filename="Research_Summary.docx"' in res_prev.headers.get("Content-Disposition", "")
+        assert 'attachment; filename="Research_Summary.docx"' in res_prev.headers.get("Content-Disposition", "")
+        assert res_prev.headers.get("Content-Security-Policy") == "sandbox"
+        assert res_prev.headers.get("X-Content-Type-Options") == "nosniff"
 
         # 6. Non-existent artifact
         res_404 = client.get("/api/artifacts/non_existent_id")

@@ -337,12 +337,14 @@ class OpenAICompatibleProvider:
         receives the API key. Shared by _completion and chat_stream —
         a streaming call must not bypass the gate.
         (Deliberately here, not in __init__: tests construct a
-        provider with a mock host and patch this method.)"""
+        provider with a mock host and patch this method.)
+        Raises ProviderUnavailable (2.8) so the failover chain treats
+        an egress block as a failover error, not a hard abort."""
         from .. import config as _config
         from ..allowlist import egress_allowed
 
         if not egress_allowed(self.base_url, allowed_domains=getattr(_config, "ALLOWED_DOMAINS", [])):
-            raise ValueError(
+            raise ProviderUnavailable(
                 f"Base URL host for {self.base_url!r} is not on the egress allow-list: "
                 "use a loopback gateway or add the host to PRIVAGENT_ALLOWED_DOMAINS."
             )

@@ -57,14 +57,16 @@ def _add_slide_header(slide: Any, title_text: str, category: str = "RESEARCH DEL
     p_title.font.color.rgb = NAVY
 
 
-def _add_slide_footer(slide: Any, current_slide: int, total_slides: int) -> None:
+def _add_slide_footer(slide: Any, current_slide: int, total_slides: int, evidence_line: str = "") -> None:
     """Add running confidentiality notice and slide number."""
     # Left footer notice
     tb_left = slide.shapes.add_textbox(Inches(0.8), Inches(6.95), Inches(8.5), Inches(0.35))
     tf_left = tb_left.text_frame
     tf_left.margin_left = tf_left.margin_top = tf_left.margin_right = tf_left.margin_bottom = 0
     p_left = tf_left.paragraphs[0]
-    p_left.text = "PrivAgent Autonomous Research Engine — Verified Technical Intelligence"
+    # 3.5 O5: honest evidence tier, not a blanket verified claim —
+    # at render time nothing has been read back yet.
+    p_left.text = f"PrivAgent Autonomous Research Engine — {evidence_line}" if evidence_line else "PrivAgent Autonomous Research Engine"
     p_left.font.name = "Segoe UI"
     p_left.font.size = Pt(8.5)
     p_left.font.color.rgb = SLATE
@@ -80,6 +82,22 @@ def _add_slide_footer(slide: Any, current_slide: int, total_slides: int) -> None
     p_right.font.size = Pt(8.5)
     p_right.font.bold = True
     p_right.font.color.rgb = NAVY
+
+
+def _claim_citation(claim: Any, cit_map: dict[str, int]) -> str:
+    """Full citation brackets for one claim (3.6).
+
+    The other renderers cite primary + supporting sources
+    ("[1, 2]"); PPTX used to cite only the primary source, so a
+    corroborated claim read as single-source on its slides. Uses
+    the shared BaseRenderer helper so the numbering matches
+    every other format.
+    """
+    src_ids = ([claim.primary_source_id] if claim.primary_source_id else []) + list(
+        claim.supporting_source_ids or []
+    )
+    brackets = BaseRenderer.format_citation_brackets(src_ids, cit_map)
+    return f" {brackets}" if brackets else ""
 
 
 def _calculate_image_fit(
@@ -222,7 +240,7 @@ class PptxRenderer(BaseRenderer):
 
         for c in high_conf[:4]:
             p_clm = tf_exec.add_paragraph()
-            cit_str = f" [{cit_map[c.primary_source_id]}]" if c.primary_source_id and c.primary_source_id in cit_map else ""
+            cit_str = _claim_citation(c, cit_map)
             p_clm.text = f"• [{c.claim_type.upper()}] {c.statement}{cit_str}"
             p_clm.font.name = "Segoe UI"
             p_clm.font.size = Pt(10.5)
@@ -274,7 +292,7 @@ class PptxRenderer(BaseRenderer):
                 type_claims = [c for c in pkg.claims.values() if c.claim_type == t_name]
                 for c in type_claims[:5]:
                     p = tf_sub.add_paragraph()
-                    cit_str = f" [{cit_map[c.primary_source_id]}]" if c.primary_source_id and c.primary_source_id in cit_map else ""
+                    cit_str = _claim_citation(c, cit_map)
                     p.text = f"• {c.statement}{cit_str}"
                     p.font.name = "Segoe UI"
                     p.font.size = Pt(11)
@@ -315,7 +333,7 @@ class PptxRenderer(BaseRenderer):
 
                 for c in sub_claims[:4]:
                     p_c = tf_sub.add_paragraph()
-                    cit_str = f" [{cit_map[c.primary_source_id]}]" if c.primary_source_id and c.primary_source_id in cit_map else ""
+                    cit_str = _claim_citation(c, cit_map)
                     p_c.text = f"• [{c.claim_type.upper()}] {c.statement}{cit_str}"
                     p_c.font.name = "Segoe UI"
                     p_c.font.size = Pt(10.5)
@@ -658,8 +676,9 @@ class PptxRenderer(BaseRenderer):
 
         # Stamp slide numbers and footers across all slides
         total_slides = len(slides_list)
+        footer_line = self.evidence_tier_line(pkg)
         for idx, slide in enumerate(slides_list, start=1):
-            _add_slide_footer(slide, idx, total_slides)
+            _add_slide_footer(slide, idx, total_slides, footer_line)
 
         prs.save(str(out_file))
         return str(out_file)

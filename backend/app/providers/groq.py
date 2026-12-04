@@ -5,8 +5,9 @@ The Llama 3.3/3.1 models are Enterprise-only on Groq and are intentionally
 not used as defaults. Never logs the API key.
 
 Rate limits are handled fail-fast: a *daily* quota (TPD/RPD) is account-wide,
-so trying the other Groq models cannot help. Those responses cascade straight
-to the Gemini fallback instead of sleeping through a multi-minute window. That
+so trying the other Groq models cannot help. Those responses raise
+ProviderUnavailable straight away (2.14: the FallbackProviderChain owns
+failover) instead of sleeping through a multi-minute window. That
 retry storm was the difference between a ~2s step and a ~40s step.
 """
 from __future__ import annotations
@@ -113,11 +114,9 @@ class GroqProvider:
                     last_exc = exc
                     continue
 
-        if config.GEMINI_API_KEY:
-            from .gemini import GeminiProvider
-            fallback = GeminiProvider(api_key=config.GEMINI_API_KEY)
-            return fallback.chat_call(prompt, history=history)
-
+        # 2.14: no internal Gemini fallback — a Groq failure surfaces
+        # as ProviderUnavailable so the FallbackProviderChain owns
+        # failover to the next configured provider.
         raise ProviderUnavailable(f"Conversational call failed: {last_exc}")
 
     def plan_call(
@@ -232,56 +231,18 @@ class GroqProvider:
                     http_status=resp.status_code,
                     fallback_reason=f"Groq error {resp.status_code}: {err_text[:120]}",
                 )
-                if not config.GEMINI_API_KEY:
-                    raise last_exc
-                break
+                # 2.14: no internal Gemini fallback — a non-retryable
+                # Groq error raises at once for the chain to fail over.
+                raise last_exc
 
             if not _groq_blocked() and last_exc and "429" in str(last_exc):
                 cooldown_s = retry_in if 0 < retry_in <= 60.0 else (min(retry_in, 60.0) if retry_in > 0 else 15.0)
                 _block_groq(cooldown_s)
 
-        # Seamless fallback to Gemini if configured.
-        if config.GEMINI_API_KEY:
-            fb_reason = quota_hint or (
-                f"Groq unavailable ({last_exc}); falling back to Gemini Flash"
-                if last_exc
-                else "Groq in cooldown; falling back to Gemini Flash"
-            )
-            log_provider_call(
-                provider="groq",
-                model=self._model,
-                request_duration_ms=0,
-                token_usage={},
-                http_status=307,
-                fallback_reason=fb_reason,
-            )
-            try:
-                from .gemini import GeminiProvider
-
-                fallback = GeminiProvider(api_key=config.GEMINI_API_KEY)
-                result = fallback.plan_call(
-                    instruction, payload, history, working_memory=working_memory
-                )
-                self.last_usage = fallback.last_usage
-                self.last_latency_ms = fallback.last_latency_ms
-                self.last_provider = fallback.name()
-                self.last_model = fallback.last_model
-                self.last_status = fallback.last_status
-                self.fallback_reason = fallback.fallback_reason or fb_reason
-                return result
-            except ProviderUnavailable as gemini_prov_exc:
-                raise ProviderUnavailable(
-                    f"{quota_hint or 'Groq unavailable;'} Gemini fallback also failed: {gemini_prov_exc}"
-                ) from gemini_prov_exc
-            except ValueError:
-                # Malformed model output from fallback: preserve PLAN_INVALID boundary
-                raise
-            except Exception as gemini_exc:
-                raise ProviderUnavailable(
-                    f"{quota_hint or 'Groq unavailable;'} Gemini fallback error: {gemini_exc}"
-                ) from gemini_exc
-
+        # 2.14: no internal fallback to Gemini — surface the failure to
+        # the FallbackProviderChain, which owns failover to the next
+        # configured provider. (Gemini stays reachable as a primary
+        # provider via PROVIDER=gemini.)
         raise ProviderUnavailable(
-            f"{quota_hint or 'Groq call failed after retries.'} No Gemini key is configured, so "
-            "there is no fallback provider."
+            f"{quota_hint or 'Groq call failed after retries.'}"
         ) from last_exc

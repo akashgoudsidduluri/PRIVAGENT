@@ -568,10 +568,22 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
             except Exception:
                 pass
             return result
+        # Phase 2 item 2.5 (P1-11 / S4-07, option B): the creation
+        # baseline never fires for below_price / daily_price — the
+        # event would be discarded here (never broadcast) while its
+        # alert hash would suppress the first tick forever. The
+        # baseline state is still stored; the first scheduled tick
+        # fires an already-satisfied condition exactly once.
         event = await asyncio.to_thread(
-            evaluate_observation, mission_id, observation, db_path=db_path)
+            evaluate_observation, mission_id, observation, db_path=db_path,
+            baseline_only=condition_type in ("below_price", "daily_price"))
         price = observation.get("price")
         price_info = observation.get("price_info") or {}
+        if price is None and isinstance(price_info, dict):
+            # Raw fetch observations carry the price under
+            # price_info, not top-level (2.2: a price-less baseline
+            # must not verify — check the effective price).
+            price = price_info.get("price")
         baseline = {
             "price": price,
             "currency": price_info.get("currency"),
@@ -582,12 +594,27 @@ async def orchestrate_monitor(objective: Any, context: Any = None, *,
         }
         result.step("extract_price_baseline", True,
                     f"baseline price {price} ({price_info.get('source') or 'no structured price'})")
-        # Stream A (§5): a real observation was stored — the
-        # baseline is verified, stored on the row.
+        # Phase 2 item 2.2 (S4-08): only mark the baseline verified
+        # when a price condition actually has a price. A price-less
+        # baseline for below_price / price_drop / daily_price can
+        # never fire, so it stays pending instead of verified.
+        # (An error-page observation never reaches here:
+        # evaluate_observation above raises on it via
+        # validate_observation, and the except below marks pending.)
+        _price_condition = condition_type in (
+            "below_price", "price_drop", "daily_price")
         try:
-            from .monitoring_spec import mark_baseline_verified
+            if _price_condition and price is None:
+                from .monitoring_spec import mark_baseline_pending
 
-            mark_baseline_verified(mission_id, db_path=db_path)
+                mark_baseline_pending(
+                    mission_id,
+                    reason="baseline has no price for a price condition",
+                    db_path=db_path)
+            else:
+                from .monitoring_spec import mark_baseline_verified
+
+                mark_baseline_verified(mission_id, db_path=db_path)
         except Exception:
             pass
     except Exception as exc:  # noqa: BLE001 — baseline failure is pending, not fatal

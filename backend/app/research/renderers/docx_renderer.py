@@ -188,7 +188,7 @@ class DocxRenderer(BaseRenderer):
             footer = section.footer
             fp = footer.paragraphs[0]
             fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            frun1 = fp.add_run("PrivAgent Autonomous Research Deliverable — Confidential & Verified        Page ")
+            frun1 = fp.add_run(f"PrivAgent Autonomous Research Deliverable — {self.evidence_tier_line(pkg)}        Page ")
             frun1.font.name = "Calibri"
             frun1.font.size = Pt(8.5)
             frun1.font.color.rgb = LIGHT_GRAY

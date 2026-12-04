@@ -481,7 +481,7 @@ class HtmlRenderer(BaseRenderer):
 
         doc_parts.append("    </main>")
         doc_parts.append('    <footer class="report-footer" role="contentinfo">')
-        doc_parts.append("      <p>PrivAgent Autonomous Research & Deliverable Generation Engine &copy; 2026. Confidential & Verified Intelligence.</p>")
+        doc_parts.append(f"      <p>PrivAgent Autonomous Research &amp; Deliverable Generation Engine &copy; 2026. {self.evidence_tier_line(pkg)}.</p>")
         doc_parts.append("    </footer>")
         doc_parts.append("  </div>")
         doc_parts.append("</body>")

@@ -77,6 +77,29 @@ class BaseRenderer(ABC):
         return ordered
 
     @staticmethod
+    def evidence_tier_line(pkg: ResearchKnowledgePackage) -> str:
+        """Honest footer wording (3.5 O5): what was actually verified.
+
+        At render time the only verifiable facts are the counts — how
+        many sources were cited and how many claims were synthesised.
+        A rendered file must not claim "verified": read-back
+        verification happens AFTER rendering and is recorded in the
+        artifact row, not the file. The line states the evidence tier
+        and points the reader at the cited sources to check."""
+        return (
+            f"Evidence: {len(pkg.sources)} source(s) cited · "
+            f"{len(pkg.claims)} claim(s) synthesised — verify at the cited sources"
+        )
+
+    @staticmethod
+    def evidence_tier_short(pkg: ResearchKnowledgePackage) -> str:
+        """Width-constrained form of :meth:`evidence_tier_line` for
+        running headers (PDF)."""
+        return (
+            f"{len(pkg.sources)} SOURCE(S) CITED · {len(pkg.claims)} CLAIM(S)"
+        )
+
+    @staticmethod
     def prepare_output_path(output_path: str) -> Path:
         """Ensure parent directory exists and return resolved Path object."""
         p = Path(output_path).resolve()
