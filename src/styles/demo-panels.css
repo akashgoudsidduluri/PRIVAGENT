@@ -149,6 +149,14 @@
   margin-bottom: 8px;
 }
 .demo-job__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.demo-job__chart { margin-top: 8px; }
+.demo-job__chart svg { width: 100%; height: auto; }
+.demo-job__chart-note {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary, #57554e);
+  margin: 4px 0 0;
+}
 
 /* ---- Today feed (workspace center) ---- */
 .demo-today {

@@ -404,7 +404,12 @@ test("empty progress updates do not render a blank step (lone thunder icon)", ()
   // appeared with only the ⚡ icon and no text — a progress event with
   // an empty message still created a timeline row. addStepItem must
   // ignore empty / whitespace-only messages.
-  const fn = agentApp.match(/function addStepItem\(message: string, stepNum\?: number\)[\s\S]*?\n\}/);
+  // P2-28 (2026-12-04): the signature below is the CURRENT one —
+  // addStepItem gained (status, resultOk) params in a refactor and
+  // the old 2-param regex stopped matching, failing the test even
+  // though the function and its empty-message guard still exist.
+  // The guard assertion itself is unchanged (not weakened).
+  const fn = agentApp.match(/function addStepItem\(message: string, stepNum\?: number, status\?: string, resultOk\?: boolean\)[\s\S]*?\n\}/);
   assert.ok(fn, "no addStepItem in agentApp.ts");
   assert.ok(fn[0].includes("if (!displayMessage) return;"), "addStepItem does not ignore empty messages");
 });

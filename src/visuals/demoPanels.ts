@@ -30,6 +30,8 @@
  */
 
 import { apiFetch, artifactUrl, API } from "../auth";
+import { buildObservationChart, chartSummary } from "./observationChart";
+import { safeHttpUrl } from "../sanitize";
 import { mountOrb, type OrbHandle } from "./orb";
 import "../styles/demo-panels.css";
 
@@ -98,18 +100,15 @@ function displaySummary(text: string): string {
   return text.replace(/\s*📎[^\n]*$/, "").trim();
 }
 
-function firstUrl(text: string): string | null {
-  const m = text.match(/https?:\/\/[^\s"'<>)]+/);
-  return m ? m[0] : null;
-}
-
-function hostOf(url: string): string {
-  try {
-    const host = new URL(url).hostname;
-    return host.startsWith("www.") ? host.slice(4) : host;
-  } catch {
-    return url;
-  }
+/** Typed action URL for a feed item (Phase 2 item 2.19, S7-7/8):
+ * the 2.1 outbox action_url, validated — a relative /api/... path
+ * is used as-is, an absolute URL only when it is http(s) with no
+ * credentials. Anything else (including a javascript: or
+ * credential-bearing URL) yields null, so no link renders. */
+function typedActionUrl(raw: string | null): string | null {
+  if (!raw) return null;
+  if (raw.startsWith("/")) return raw;
+  return safeHttpUrl(raw);
 }
 
 async function getJson(path: string): Promise<Json | null> {
@@ -369,6 +368,48 @@ async function updateJobSchedule(jobId: string, intervalSeconds: number): Promis
   }
 }
 
+/* Phase 2 item 2.20 (S7-5): per-job chart cache. The poll
+ * re-renders the job list, but the history is re-fetched only when
+ * the job's last_run_at moved — otherwise the cached SVG is
+ * reused, so a quiet poll costs no request per card. The cache
+ * holds the SVG string + caption text (never serialised HTML):
+ * the slot is filled by parsing the SVG with DOMParser, never by
+ * innerHTML assignment (the no-innerHTML guard,
+ * backend/tests/test_no_innerhtml.py, forbids bare identifiers
+ * reaching innerHTML). */
+const jobChartCache = new Map<string, { lastRunAt: number | null; svg: string | null; caption: string }>();
+
+function renderChartSlot(slot: HTMLElement, cached: { svg: string | null; caption: string }): void {
+  slot.replaceChildren();
+  if (cached.svg) {
+    const doc = new DOMParser().parseFromString(cached.svg, "image/svg+xml");
+    const node = doc.documentElement;
+    if (node && node.tagName.toLowerCase() !== "parsererror") slot.appendChild(node);
+  }
+  slot.appendChild(h("p", "demo-job__chart-note", cached.caption));
+}
+
+async function fillJobChart(jobId: string, slot: HTMLElement, lastRunAt: number | null): Promise<void> {
+  const cached = jobChartCache.get(jobId);
+  if (cached && cached.lastRunAt === lastRunAt) {
+    renderChartSlot(slot, cached);
+    return;
+  }
+  const data = await getJson(`/api/scheduled/${encodeURIComponent(jobId)}/runs`);
+  const runs = data ? asArr(data.runs) : [];
+  let entry: { lastRunAt: number | null; svg: string | null; caption: string };
+  if (!data || runs.length === 0) {
+    entry = { lastRunAt, svg: null, caption: "No observations yet — the chart appears after the first check." };
+  } else {
+    const svg = buildObservationChart(runs);
+    entry = svg
+      ? { lastRunAt, svg, caption: chartSummary(runs) }
+      : { lastRunAt, svg: null, caption: "No price or title history yet — the chart appears after a check records one." };
+  }
+  jobChartCache.set(jobId, entry);
+  renderChartSlot(slot, entry);
+}
+
 function renderScheduled(): void {
   const root = document.getElementById("scheduledList");
   if (!root) return;
@@ -460,6 +501,15 @@ function renderScheduled(): void {
     });
     actions.appendChild(del);
     li.appendChild(actions);
+    // Phase 2 item 2.20 (S7-5): observation chart for this job,
+    // rendered from the 2.11 history endpoint (price-over-time +
+    // title-change markers) — never from single-state storage.
+    const chartSlot = h("div", "demo-job__chart");
+    chartSlot.textContent = "Loading history…";
+    li.appendChild(chartSlot);
+    void fillJobChart(id, chartSlot, asNum(job.last_run_at)).catch(() => {
+      chartSlot.textContent = "History unavailable.";
+    });
     list.appendChild(li);
   }
   root.appendChild(list);
@@ -546,17 +596,24 @@ function renderTodayFeed(): void {
       return p !== null ? `₹${p.toLocaleString("en-IN")}` : null;
     })();
     const top = h("div", "demo-feed__top");
-    top.appendChild(h("span", "demo-feed__kind", kind === "monitor" ? "WATCH" : kind.replace(/_/g, " ").toUpperCase() || "UPDATE"));
+    // Phase 2 item 2.19 (S7-7/8): a daily_price digest gets its own
+    // badge — it is a routine receipt, not an alert.
+    const isDigest = kind === "scheduled_digest" || asStr(ev.result_kind) === "digest";
+    top.appendChild(h("span", "demo-feed__kind", isDigest ? "DIGEST" : kind === "monitor" ? "WATCH" : kind.replace(/_/g, " ").toUpperCase() || "UPDATE"));
     top.appendChild(h("time", "demo-feed__time", relTime(asNum(ev.created_at))));
     if (price) top.appendChild(h("span", "demo-feed__price", price));
     li.appendChild(top);
     li.appendChild(h("p", "demo-feed__text", summary));
 
     const links = h("div", "demo-feed__links");
-    const url = firstUrl(summary);
-    if (url) {
-      const a = h("a", "demo-link", `Open ${hostOf(url)} ↗`);
-      a.setAttribute("href", url);
+    // Phase 2 item 2.19 (S7-7/8): actions render from the typed
+    // outbox fields (action_label/action_url, 2.1), never by
+    // regexing a URL out of the prose summary. An old row with no
+    // action fields renders no link at all.
+    const actionUrl = typedActionUrl(asStr(ev.action_url));
+    if (actionUrl) {
+      const a = h("a", "demo-link", asStr(ev.action_label) || "Open link ↗");
+      a.setAttribute("href", actionUrl);
       a.setAttribute("target", "_blank");
       a.setAttribute("rel", "noopener noreferrer");
       links.appendChild(a);
@@ -569,9 +626,9 @@ function renderTodayFeed(): void {
       void artifactsForTask(taskId).then(arts => {
         slot.innerHTML = "";
         if (arts.length === 0) {
-          const a = h("a", "demo-link", "Open in Artifacts ↗");
-          a.setAttribute("href", "#artifacts");
-          slot.appendChild(a);
+          // Observation jobs mint no artifact by design: no link,
+          // the answer is the message above.
+          slot.textContent = "No file for this check — the answer is the message above";
           return;
         }
         for (const a of arts.slice(0, 2)) {
@@ -874,6 +931,14 @@ async function refreshAllInner(): Promise<void> {
   state.lastPollAt = Date.now();
 
   // Toasts for genuinely new unread events (never on first poll).
+  // Phase 2 item 2.9 (P1-15 / S1-F5): single owner for toasting.
+  // The WS live path (agentApp.ts) owns toasts; this poll updates
+  // the feed/badge only. It toasts ONLY an event that arrived while
+  // the socket was down (window.__privagentWsLive is not true) and
+  // that the WS path has not already toasted (shared
+  // __privagentToastedEventIds set, keyed by the durable event id —
+  // the 2.10 outbox dedup key). An event the WS path toasted is
+  // never re-toasted here, even if the socket drops afterwards.
   if (!firstEventPollDone) {
     for (const ev of state.events) {
       const id = asStr(ev.id);
@@ -881,11 +946,18 @@ async function refreshAllInner(): Promise<void> {
     }
     firstEventPollDone = true;
   } else {
+    const wsLive =
+      (window as unknown as { __privagentWsLive?: boolean }).__privagentWsLive === true;
+    const toastedIds =
+      (window as unknown as { __privagentToastedEventIds?: Set<string> })
+        .__privagentToastedEventIds;
     for (const ev of state.events) {
       const id = asStr(ev.id);
       if (!id || seenEventIds.has(id)) continue;
       seenEventIds.add(id);
       if (asNum(ev.acknowledged) !== 0) continue;
+      if (wsLive) continue;
+      if (toastedIds?.has(id)) continue;
       const summary = displaySummary(asStr(ev.summary) || asStr(ev.title) || "New update");
       const diff = ev.diff_data as Json | undefined;
       const hasPrice = diff ? asNum(diff.price) !== null : false;
@@ -895,6 +967,7 @@ async function refreshAllInner(): Promise<void> {
           document.getElementById("todayFeed")?.scrollIntoView({ behavior: "smooth", block: "start" });
         }, 350);
       });
+      toastedIds?.add(id);
     }
   }
 

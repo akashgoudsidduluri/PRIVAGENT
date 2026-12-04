@@ -63,6 +63,314 @@ const showError = (scope: Element, error: unknown) => {
 const rerender = () => window.dispatchEvent(new Event('hashchange'));
 let emailTimerInterval: number | undefined;
 
+// ---------------------------------------------------------------------------
+// 3.1: Artifacts (Deliverables) workspace grid.
+// ---------------------------------------------------------------------------
+// The Control Center re-mounts views on hashchange rerenders, so the
+// grid's search / format / sort / page live here — not in the DOM —
+// and are restored on every mount instead of resetting mid-typing.
+// The grid is driven by GET /api/artifacts (paged, server-filtered):
+// it never samples chats, so artifacts from any chat appear.
+// 3.3: rename/delete live here — the card menu offers copy-link /
+// copy-id alongside Rename / Delete (PATCH / DELETE /api/artifacts/{id}).
+const workspaceArtifactsState = { q: '', format: '', sort: 'newest', page: 0 };
+const WORKSPACE_ARTIFACTS_PAGE_SIZE = 20;
+const WORKSPACE_ARTIFACT_FORMATS = ['pdf', 'docx', 'xlsx', 'markdown', 'csv', 'txt', 'html', 'png'];
+const WORKSPACE_ARTIFACT_SORTS: Array<[string, string]> = [
+  ['newest', 'Newest first'],
+  ['oldest', 'Oldest first'],
+  ['name', 'Name A–Z'],
+  ['size', 'Largest first'],
+];
+
+const formatArtifactSize = (bytes: unknown): string => {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+};
+// 3.3: the badge reads the real version column the API returns
+// (a.version); the old metadata/runs fallback is gone — the column
+// is authoritative, and save_artifact already folds a metadata
+// version or cumulative runs count into it server-side.
+const artifactVersionLabel = (a: any): string =>
+  'v' + String(a?.version ?? 1);
+const artifactStatusLabel = (a: any): string =>
+  String(a?.status ?? a?.metadata?.status ?? 'completed');
+const artifactChatLabel = (a: any, chats: any[]): string => {
+  const c = (chats || []).find((x: any) => x.id === a.conversation_id);
+  if (c) return c.title;
+  return a.conversation_id ? 'chat ' + String(a.conversation_id).slice(0, 8) + '…' : 'no chat';
+};
+// 3.5 O6: formats the per-card re-export control offers (the card's
+// own format is excluded per-card), and the formats the in-app
+// preview modal can render. The modal list mirrors the O4 inline
+// allow-list minus html — the backend serves html as an attachment,
+// never inline, so it has no in-app preview.
+const REEXPORT_FORMATS: Array<[string, string]> = [
+  ['pdf', 'PDF'], ['docx', 'Word'], ['pptx', 'Slides'], ['xlsx', 'Excel'],
+  ['csv', 'CSV'], ['markdown', 'Markdown'], ['html', 'HTML'], ['txt', 'Text'],
+];
+const PREVIEWABLE_TEXT_FORMATS = ['txt', 'markdown', 'csv'];
+const PREVIEWABLE_IMAGE_FORMATS = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
+const artifactCard = (a: any, chats: any[]): string => {
+  const created = a.created_at ? new Date(Number(a.created_at) * 1000).toLocaleString() : 'unknown date';
+  const downloadUrl = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/download');
+  const previewUrl = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/preview');
+  const ownFmt = String(a.file_format || '').toLowerCase();
+  const reexportOptions = REEXPORT_FORMATS.filter(([f]) => f !== ownFmt)
+    .map(([f, l]) => '<option value="' + f + '">' + safe(l) + '</option>').join('');
+  return '<article class="cc-artifact-card">' +
+    '<div class="cc-artifact-top">' + tag(String(a.file_format || 'file').toUpperCase()) +
+    '<span class="cc-tag">' + safe(artifactVersionLabel(a)) + '</span>' +
+    '<span class="cc-tag">' + safe(artifactStatusLabel(a)) + '</span></div>' +
+    '<h3>' + safe(a.title || a.filename) + '</h3>' +
+    '<p>' + safe(a.summary || '') + '</p>' +
+    '<small>' + safe(created) + ' · ' + safe(formatArtifactSize(a.file_size_bytes)) +
+    ' · ' + safe(artifactChatLabel(a, chats)) +
+    (a.task_id ? ' · task ' + safe(String(a.task_id).slice(0, 8)) + '…' : '') + '</small>' +
+    '<div class="cc-artifact-actions">' +
+    // 3.5 O6: Preview opens the in-app modal (data-preview-artifact),
+    // not a new tab — the modal renders the preview where the format
+    // allows and offers the download where it does not.
+    '<button class="cc-button cc-button--outline" data-preview-artifact="' + safe(a.artifact_id) + '" data-preview-url="' + safe(previewUrl) + '">Preview</button>' +
+    '<a class="cc-button" href="' + safe(downloadUrl) + '">Download ↓</a>' +
+    '<button class="cc-button cc-button--outline" data-versions-artifact="' + safe(a.artifact_id) + '">Versions</button>' +
+    '<div class="cc-artifact-menu-wrap"><button class="cc-button cc-button--outline" data-artifact-menu="' + safe(a.artifact_id) + '" aria-label="More actions for ' + safe(a.title || a.filename) + '">⋯</button>' +
+    '<div class="cc-artifact-menu" hidden>' +
+    '<button type="button" data-copy-link="' + safe(downloadUrl) + '">Copy download link</button>' +
+    '<button type="button" data-copy-id="' + safe(a.artifact_id) + '">Copy artifact ID</button>' +
+    // 3.3: rename (PATCH) and delete (DELETE) — a superseded version
+    // refuses the rename server-side (409); delete removes the row
+    // and the file together and leaves an audit tombstone.
+    '<button type="button" data-rename-artifact="' + safe(a.artifact_id) + '" data-artifact-title="' + safe(a.title || '') + '" data-artifact-filename="' + safe(a.filename || '') + '">Rename</button>' +
+    '<button type="button" data-delete-artifact="' + safe(a.artifact_id) + '" data-artifact-title="' + safe(a.title || a.filename) + '">Delete</button>' +
+    // 3.5 O6: per-format re-export — the same artifact re-rendered in
+    // another supported format (POST /api/artifacts/{id}/re-export);
+    // the card's own format is not offered. A successful re-export
+    // reloads the grid, where the new version appears.
+    '<label class="cc-artifact-reexport">Re-export as <select data-reexport-artifact="' + safe(a.artifact_id) + '" aria-label="Re-export ' + safe(a.title || a.filename) + ' as"><option value="">Choose format…</option>' + reexportOptions + '</select></label>' +
+    '</div></div></div>' +
+    // 3.5 O6: versions view — filled on demand by the Versions
+    // button (GET /api/artifacts/{id}/versions); superseded rows
+    // stay visible here with their status.
+    '<div class="cc-artifact-versions-wrap" hidden></div></article>';
+};
+
+async function mountWorkspaceArtifacts(content: HTMLElement, isCurrent: () => boolean): Promise<void> {
+  const st = workspaceArtifactsState;
+  // Chat titles for the per-card chat label; the grid itself never
+  // depends on this — a failed chats read falls back to raw chat ids.
+  const chats = await request('/api/chats').catch(() => []);
+  if (!isCurrent()) return;
+  // 3.5 O6: the view also carries the in-app preview modal (filled
+  // by the Preview button instead of opening a new tab). The dialog
+  // is created once per mount; only its title/body change per
+  // artifact. (This comment sits outside the innerHTML assignment
+  // below: the XSS guard scans that statement's raw text.)
+  content.innerHTML = card('Deliverables',
+    '<div class="cc-artifact-toolbar">' +
+    '<input id="wsArtSearch" type="search" placeholder="Search artifacts…" value="' + safe(st.q) + '" aria-label="Search artifacts">' +
+    '<select id="wsArtFormat" aria-label="Filter by format"><option value="">All formats</option>' +
+    WORKSPACE_ARTIFACT_FORMATS.map(f => '<option value="' + safe(f) + '"' + (st.format === f ? ' selected' : '') + '>' + safe(f.toUpperCase()) + '</option>').join('') +
+    '</select>' +
+    '<select id="wsArtSort" aria-label="Sort artifacts">' +
+    WORKSPACE_ARTIFACT_SORTS.map(([v, l]) => '<option value="' + safe(v) + '"' + (st.sort === v ? ' selected' : '') + '>' + safe(l) + '</option>').join('') +
+    '</select></div>' +
+    '<div id="wsArtGrid" class="cc-artifact-grid" aria-live="polite"><p class="cc-note">Loading artifacts…</p></div>' +
+    '<div class="cc-artifact-pager"><span id="wsArtCount"></span><span style="flex:1"></span>' +
+    '<button id="wsArtPrev" class="cc-button cc-button--outline">← Prev</button>' +
+    '<button id="wsArtNext" class="cc-button cc-button--outline">Next →</button></div>' +
+    '<div id="wsArtModal" class="cc-artifact-modal" hidden role="dialog" aria-modal="true" aria-labelledby="wsArtModalTitle">' +
+    '<div class="cc-artifact-modal-dialog"><div class="cc-artifact-modal-head"><h3 id="wsArtModalTitle"></h3>' +
+    '<button id="wsArtModalClose" class="cc-button cc-button--outline" aria-label="Close preview">✕</button></div>' +
+    '<div id="wsArtModalBody" class="cc-artifact-modal-body"></div></div></div>',
+    'ARTIFACT MEMORY');
+  const grid = content.querySelector<HTMLElement>('#wsArtGrid')!;
+  const countEl = content.querySelector<HTMLElement>('#wsArtCount')!;
+  const prevBtn = content.querySelector<HTMLButtonElement>('#wsArtPrev')!;
+  const nextBtn = content.querySelector<HTMLButtonElement>('#wsArtNext')!;
+  // load() re-renders only the grid + pager: typing in the search box
+  // is never interrupted by a refresh of the toolbar that holds it.
+  const load = async () => {
+    const params = new URLSearchParams({
+      limit: String(WORKSPACE_ARTIFACTS_PAGE_SIZE),
+      offset: String(st.page * WORKSPACE_ARTIFACTS_PAGE_SIZE),
+      sort: st.sort,
+    });
+    if (st.q) params.set('q', st.q);
+    if (st.format) params.set('format', st.format);
+    let data: any;
+    try {
+      data = await request('/api/artifacts?' + params.toString());
+    } catch (err) {
+      if (isCurrent()) grid.innerHTML = empty('Artifacts unavailable', safe(err));
+      return;
+    }
+    if (!isCurrent()) return;
+    const items = data.items || [];
+    const total = data.total || 0;
+    // 3.5 O6: id -> artifact lookup for the preview modal (the
+    // Versions list fetches older versions the grid never loaded,
+    // and they register here too).
+    items.forEach((a: any) => { artifactsById[a.artifact_id] = a; });
+    grid.innerHTML = items.length
+      ? items.map((a: any) => artifactCard(a, chats)).join('')
+      : empty('Room for your next discovery', 'Completed research exports will appear here.');
+    const start = total === 0 ? 0 : st.page * WORKSPACE_ARTIFACTS_PAGE_SIZE + 1;
+    const end = Math.min(total, (st.page + 1) * WORKSPACE_ARTIFACTS_PAGE_SIZE);
+    countEl.textContent = 'Showing ' + start + '–' + end + ' of ' + total + ' artifact' + (total === 1 ? '' : 's');
+    prevBtn.disabled = st.page === 0;
+    nextBtn.disabled = (st.page + 1) * WORKSPACE_ARTIFACTS_PAGE_SIZE >= total;
+    grid.querySelectorAll<HTMLButtonElement>('[data-artifact-menu]').forEach(b => b.onclick = () => {
+      const menu = b.parentElement?.querySelector<HTMLElement>('.cc-artifact-menu');
+      const wasHidden = menu?.hidden;
+      grid.querySelectorAll<HTMLElement>('.cc-artifact-menu').forEach(m => { m.hidden = true; });
+      if (menu && wasHidden) menu.hidden = false;
+    });
+    const copyText = async (btn: HTMLButtonElement, text: string) => {
+      try { await navigator.clipboard.writeText(text); } catch { /* clipboard unavailable: no-op */ }
+      const label = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = label; }, 1500);
+    };
+    grid.querySelectorAll<HTMLButtonElement>('[data-copy-link]').forEach(b => b.onclick = () => void copyText(b, b.dataset.copyLink || ''));
+    grid.querySelectorAll<HTMLButtonElement>('[data-copy-id]').forEach(b => b.onclick = () => void copyText(b, b.dataset.copyId || ''));
+    // 3.3: rename prompts for a new title, then a new filename
+    // (same extension — the server rejects an extension change);
+    // either prompt may be left as-is, and cancelling either one
+    // aborts the rename. Delete confirms, then removes the row and
+    // the file together; both reload the grid on success.
+    grid.querySelectorAll<HTMLButtonElement>('[data-rename-artifact]').forEach(b => b.onclick = async () => {
+      const title = window.prompt('New title', b.dataset.artifactTitle || '');
+      if (title === null) return;
+      const filename = window.prompt('New filename (same extension)', b.dataset.artifactFilename || '');
+      if (filename === null) return;
+      try {
+        await request('/api/artifacts/' + encodeURIComponent(b.dataset.renameArtifact || ''), jsonOptions('PATCH', { title: title.trim(), filename: filename.trim() }));
+        await load();
+      } catch (err) { showError(content, err); }
+    });
+    grid.querySelectorAll<HTMLButtonElement>('[data-delete-artifact]').forEach(b => b.onclick = async () => {
+      if (!window.confirm('Delete "' + (b.dataset.artifactTitle || 'this artifact') + '"? The file and its record are removed. This cannot be undone.')) return;
+      try {
+        await request('/api/artifacts/' + encodeURIComponent(b.dataset.deleteArtifact || ''), { method: 'DELETE' });
+        await load();
+      } catch (err) { showError(content, err); }
+    });
+    // 3.5 O6: in-app preview (modal), versions view, per-format
+    // re-export — wired per load() like the menu handlers above.
+    wirePreviewButtons(grid);
+    grid.querySelectorAll<HTMLButtonElement>('[data-versions-artifact]').forEach(b => b.onclick = async () => {
+      const wrap = b.closest('article')?.querySelector<HTMLElement>('.cc-artifact-versions-wrap');
+      if (!wrap) return;
+      if (!wrap.hidden && wrap.dataset.loaded) { wrap.hidden = true; return; }
+      wrap.hidden = false;
+      if (wrap.dataset.loaded) return;
+      wrap.innerHTML = '<p class="cc-note">Loading versions…</p>';
+      try {
+        const data = await request('/api/artifacts/' + encodeURIComponent(b.dataset.versionsArtifact || '') + '/versions');
+        const versions = data.versions || [];
+        versions.forEach((v: any) => { artifactsById[v.artifact_id] = v; });
+        // 3.5 O6: built into a named variable (not inline in the
+        // innerHTML assignment) so the XSS guard can trust it via
+        // SAFE_IDENTIFIERS — every dynamic value passes through
+        // safe() or tag() (see test_no_innerhtml.py).
+        const versionsHtml = versions.length
+          ? '<ul class="cc-artifact-versions">' + versions.map((v: any) => {
+            const vPreview = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(v.artifact_id) + '/preview');
+            const vDownload = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(v.artifact_id) + '/download');
+            return '<li>' + tag(artifactVersionLabel(v)) + tag(artifactStatusLabel(v)) +
+              '<span>' + safe(v.filename || '') + '</span>' +
+              '<small>' + safe(v.created_at ? new Date(Number(v.created_at) * 1000).toLocaleString() : 'unknown date') + '</small>' +
+              '<button class="cc-button cc-button--outline" data-preview-artifact="' + safe(v.artifact_id) + '" data-preview-url="' + safe(vPreview) + '">Preview</button>' +
+              '<a class="cc-button cc-button--outline" href="' + safe(vDownload) + '">Download</a></li>';
+          }).join('') + '</ul>'
+          : empty('No versions', 'This artifact has no version history.');
+        wrap.innerHTML = versionsHtml;
+        wrap.dataset.loaded = '1';
+        wirePreviewButtons(wrap);
+      } catch (err) { wrap.innerHTML = empty('Versions unavailable', safe(err)); }
+    });
+    grid.querySelectorAll<HTMLSelectElement>('[data-reexport-artifact]').forEach(sel => sel.onchange = async () => {
+      const fmt = sel.value;
+      if (!fmt) return;
+      sel.disabled = true;
+      try {
+        await request('/api/artifacts/' + encodeURIComponent(sel.dataset.reexportArtifact || '') + '/re-export', jsonOptions('POST', { format: fmt }));
+        await load();
+      } catch (err) { showError(content, err); sel.disabled = false; sel.value = ''; }
+    });
+  };
+  // 3.5 O6: in-app preview modal. PDF renders in an iframe (the
+  // backend serves it inline under the O4 allow-list); text formats
+  // are fetched with auth and shown escaped in a <pre>; raster
+  // images use an <img>. Office formats and HTML have no in-app
+  // preview — the modal says so and offers the download instead.
+  // The modal is never fed raw artifact bytes as HTML: text previews
+  // go through safe(), and iframe/img sources are URL-escaped.
+  const artifactsById: Record<string, any> = {};
+  const openPreview = async (a: any) => {
+    const modal = content.querySelector<HTMLElement>('#wsArtModal')!;
+    const title = content.querySelector<HTMLElement>('#wsArtModalTitle')!;
+    const body = content.querySelector<HTMLElement>('#wsArtModalBody')!;
+    title.textContent = (a.title || a.filename || 'Preview') + ' · ' + artifactVersionLabel(a);
+    const fmt = String(a.file_format || '').toLowerCase();
+    const previewUrl = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/preview');
+    const downloadUrl = artifactUrl(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/download');
+    modal.hidden = false;
+    if (fmt === 'pdf') {
+      body.innerHTML = '<iframe src="' + safe(previewUrl) + '" title="Preview of ' + safe(a.title || a.filename) + '"></iframe>';
+    } else if (PREVIEWABLE_TEXT_FORMATS.includes(fmt)) {
+      body.innerHTML = '<p class="cc-note">Loading preview…</p>';
+      try {
+        const res = await apiFetch(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/preview');
+        if (!res.ok) throw Error('Backend returned ' + res.status);
+        body.innerHTML = '<pre>' + safe(await res.text()) + '</pre>';
+      } catch (err) { body.innerHTML = empty('Preview unavailable', safe(err)); }
+    } else if (PREVIEWABLE_IMAGE_FORMATS.includes(fmt)) {
+      body.innerHTML = '<img src="' + safe(previewUrl) + '" alt="' + safe(a.title || a.filename) + '">';
+    } else {
+      body.innerHTML = '<p>No in-app preview for .' + safe(fmt) + ' files — the preview is served as a download instead.</p><p><a class="cc-button" href="' + safe(downloadUrl) + '">Download ↓</a></p>';
+    }
+  };
+  const closePreview = () => {
+    const modal = content.querySelector<HTMLElement>('#wsArtModal');
+    if (modal) { modal.hidden = true; }
+  };
+  const wirePreviewButtons = (scope: Element) => {
+    scope.querySelectorAll<HTMLButtonElement>('[data-preview-artifact]').forEach(b => b.onclick = () => {
+      const a = artifactsById[b.dataset.previewArtifact || ''];
+      if (a) void openPreview(a);
+    });
+  };
+  content.querySelector<HTMLButtonElement>('#wsArtModalClose')!.onclick = closePreview;
+  content.querySelector<HTMLElement>('#wsArtModal')!.addEventListener('click', event => {
+    if (event.target === content.querySelector('#wsArtModal')) closePreview();
+  });
+  const search = content.querySelector<HTMLInputElement>('#wsArtSearch')!;
+  let debounce: number | undefined;
+  search.addEventListener('input', () => {
+    window.clearTimeout(debounce);
+    debounce = window.setTimeout(() => { st.q = search.value.trim(); st.page = 0; void load(); }, 300);
+  });
+  search.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      window.clearTimeout(debounce);
+      st.q = search.value.trim(); st.page = 0; void load();
+    }
+  });
+  content.querySelector<HTMLSelectElement>('#wsArtFormat')!.addEventListener('change', event => {
+    st.format = (event.currentTarget as HTMLSelectElement).value; st.page = 0; void load();
+  });
+  content.querySelector<HTMLSelectElement>('#wsArtSort')!.addEventListener('change', event => {
+    st.sort = (event.currentTarget as HTMLSelectElement).value; st.page = 0; void load();
+  });
+  prevBtn.onclick = () => { if (st.page > 0) { st.page--; void load(); } };
+  nextBtn.onclick = () => { st.page++; void load(); };
+  await load();
+}
+
 export async function mountControlView(index: number, content: HTMLElement, isCurrent: () => boolean): Promise<void> {
   if (!content.children.length) {
     content.innerHTML = empty('Reading local runtime…', 'Connecting to ' + safe(API));
@@ -279,11 +587,7 @@ export async function mountControlView(index: number, content: HTMLElement, isCu
     if (index === 5) await mountMcp(content, isCurrent);
     if (index === 6) await mountMemory(content, isCurrent);
     if (index === 7) {
-      const chats = await request('/api/chats');
-      const sample = (chats || []).slice(0, 10);
-      const groups = await Promise.all(sample.map((c: any) => request('/api/chats/' + encodeURIComponent(c.id) + '/artifacts').catch(() => [])));
-      if (!isCurrent()) return;
-      content.innerHTML = card('Deliverables', groups.flat().map((a: any) => '<article class="cc-row"><div><small>' + safe(a.file_format?.toUpperCase()) + ' · ' + safe(a.file_size_bytes) + ' bytes</small><h3>' + safe(a.title || a.filename) + '</h3><p>' + safe(a.summary) + '</p></div><a class="cc-button" href="' + artifactUrl(API + '/api/artifacts/' + encodeURIComponent(a.artifact_id) + '/download') + '">Download ↗</a></article>').join('') || empty('Room for your next discovery', 'Completed research exports will appear here.'), 'ARTIFACT MEMORY');
+      await mountWorkspaceArtifacts(content, isCurrent);
     }
     if (index === 9) {
       // Preserve the operator's audit filter/limit across the 5s live

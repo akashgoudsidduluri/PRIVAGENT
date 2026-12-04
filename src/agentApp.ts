@@ -2105,6 +2105,23 @@ document.addEventListener("click", event => {
 // ----------------------------------------------------
 
 const renderedAlertIds = new Set<string>();
+
+// Phase 2 item 2.9 (P1-15 / S1-F5): single owner for toasting. The
+// WS live path (this module) owns toasts; the demo-panels poll
+// (demoPanels.ts) must never toast an event this path already
+// toasted. The two modules already share state via window
+// (__privagentActiveChatId precedent); the live flag and the
+// toasted-ids set follow it. The event id is the durable identity
+// (the 2.10 outbox dedup key), so the set is keyed by it.
+function sharedToastedEventIds(): Set<string> {
+  const w = window as unknown as { __privagentToastedEventIds?: Set<string> };
+  if (!w.__privagentToastedEventIds) w.__privagentToastedEventIds = new Set<string>();
+  return w.__privagentToastedEventIds;
+}
+
+function setWsLive(live: boolean): void {
+  (window as unknown as { __privagentWsLive?: boolean }).__privagentWsLive = live;
+}
 let alertBadgeEl: HTMLButtonElement | null = null;
 let alertToastEl: HTMLElement | null = null;
 let alertToastTimer: number | undefined;
@@ -2124,6 +2141,13 @@ interface MonitorAlert {
   // only when this is absent (back-compat) or equals the open chat.
   chat_id?: string | null;
   conversation_id?: string | null;
+  // Phase 2 item 2.19 (S7-7/8): typed action fields from the 2.1
+  // outbox columns — the only source of an action link. Old rows
+  // carry nulls and render no link.
+  result_kind?: string | null;
+  action_label?: string | null;
+  action_url?: string | null;
+  status?: string | null;
 }
 
 function alertEventId(ev: MonitorAlert): string {
@@ -2200,6 +2224,14 @@ function renderMonitorAlert(ev: MonitorAlert, opts?: { toast?: boolean; markRead
   const title = ev.title || (ev.kind === "scheduled_blocked" ? "Scheduled job blocked" : "Watch alert");
   const text = alertEventText(ev);
   const when = alertEventTime(ev);
+  // Phase 2 item 2.19 (S7-7/8): the action link renders from the
+  // typed outbox fields only — never from a URL regexed out of the
+  // prose. A relative /api/... path is used as-is; an absolute URL
+  // only when it is http(s) with no credentials (safeHttpUrl).
+  const rawActionUrl = ev.action_url || null;
+  const actionUrl = rawActionUrl
+    ? (rawActionUrl.startsWith("/") ? rawActionUrl : safeHttpUrl(rawActionUrl))
+    : null;
   if (stepsList) {
     const placeholder = stepsList.querySelector(".agent-step-placeholder");
     if (placeholder) placeholder.remove();
@@ -2211,6 +2243,7 @@ function renderMonitorAlert(ev: MonitorAlert, opts?: { toast?: boolean; markRead
       <div class="agent-step-item__text">
         <div class="agent-step-item__label"><strong>${escapeHtml(title)}</strong>${when ? ` <span style="opacity:.7">· ${escapeHtml(when)}</span>` : ""}</div>
         <div class="md-body">${escapeHtml(text)}</div>
+        ${actionUrl ? `<div><a href="${escapeHtml(actionUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(ev.action_label || "Open link")}</a></div>` : ""}
       </div>`;
     stepsList.appendChild(li);
     li.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -2221,7 +2254,12 @@ function renderMonitorAlert(ev: MonitorAlert, opts?: { toast?: boolean; markRead
     const card = document.querySelector<HTMLElement>(`.watch-card[data-watch-id="${CSS.escape(ev.mission_id)}"]`);
     if (card) void hydrateWatchCard(card);
   }
-  if (opts?.toast !== false) showAlertToast(title, text);
+  if (opts?.toast !== false) {
+    showAlertToast(title, text);
+    // 2.9: record the toast in the shared set so the demo-panels
+    // poll never toasts the same event a second time.
+    sharedToastedEventIds().add(id);
+  }
   if (opts?.markRead && ev.id) void markMonitorEventRead(ev.id);
   else if (opts?.markRead && ev.event_id) void markMonitorEventRead(ev.event_id);
 }
@@ -2273,6 +2311,7 @@ function connectWebSocket(): void {
   activeSocket = ws;
 
   ws.onopen = () => {
+    setWsLive(true);
     setConnectionStatus(true, "Online");
     // Stream C (R-04): missed alerts are pulled on every connect —
     // an alert generated while the frontend was closed shows up
@@ -2440,6 +2479,7 @@ function connectWebSocket(): void {
 
   ws.onclose = () => {
     if (activeSocket === ws) activeSocket = null;
+    setWsLive(false);
     setConnectionStatus(false, "Reconnecting...");
     // Exactly one pending reconnect: a second onclose (or a manual
     // connectWebSocket call) must not schedule another one.
@@ -2452,6 +2492,7 @@ function connectWebSocket(): void {
   };
 
   ws.onerror = () => {
+    setWsLive(false);
     setConnectionStatus(false, "Offline");
   };
 }

@@ -327,3 +327,76 @@ def test_verifier_does_not_flag_companion_instruction_as_research():
         "Find the best wireless mouse under 8000 and write a detailed report with sources."
     ) == "RESEARCH"
     assert classify_instruction_type("Create a calendar event tomorrow at 10am for SIH review.") == "CONVERSATIONAL"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.4 (S3-F4): fact questions need a source or an unverified label
+# ---------------------------------------------------------------------------
+
+_FACT_Q = "What is new in TypeScript 5.6 compared with 5.5, and where is it documented?"
+
+
+def test_fact_question_without_source_gets_unverified_label():
+    """A fact-shaped answer with no retrieved source is NOT blessed as
+    verified: the message carries the explicit unverified label and
+    is_verified is False, while the state stays completed (an answer
+    was produced)."""
+    res = verify_task_completion(
+        instruction=_FACT_Q,
+        candidate_state="completed",
+        message="TypeScript 5.6 adds new syntax features and performance improvements.",
+    )
+    assert res.state == "completed"
+    assert res.is_verified is False
+    assert "Answered from model knowledge, unverified" in res.message
+    assert "no source was retrieved" in res.message
+
+
+def test_fact_question_with_cited_url_still_blessed():
+    """The same fact question with a source URL cited in the answer
+    passes through the fallback exactly as before."""
+    res = verify_task_completion(
+        instruction=_FACT_Q,
+        candidate_state="completed",
+        message="TypeScript 5.6 adds new syntax features. See https://www.typescriptlang.org/docs/ for details.",
+    )
+    assert res.state == "completed"
+    assert res.is_verified is True
+    assert "unverified" not in res.message.lower()
+
+
+def test_fact_question_with_sources_in_memory_still_blessed():
+    """Sources recorded in working memory also count as retrieved."""
+    res = verify_task_completion(
+        instruction=_FACT_Q,
+        candidate_state="completed",
+        message="TypeScript 5.6 adds new syntax features.",
+        working_memory={"sources": {"src_1": {"url": "https://www.typescriptlang.org/docs/"}}},
+    )
+    assert res.state == "completed"
+    assert res.is_verified is True
+
+
+def test_non_fact_conversational_turn_unaffected():
+    """A non-fact conversational turn (explanation) is untouched by
+    the 2.4 scope: still completed and verified, with no label."""
+    res = verify_task_completion(
+        instruction="Explain recursion.",
+        candidate_state="completed",
+        message="Recursion is when a function calls itself.",
+    )
+    assert res.state == "completed"
+    assert res.is_verified is True
+    assert "unverified" not in res.message.lower()
+
+
+def test_fact_question_already_labelled_is_not_double_labelled():
+    """An answer that already carries the unverified label keeps it
+    exactly once and stays is_verified False."""
+    res = verify_task_completion(
+        instruction=_FACT_Q,
+        candidate_state="completed",
+        message="TypeScript 5.6 adds X. (Answered from model knowledge, unverified.)",
+    )
+    assert res.is_verified is False
+    assert res.message.count("unverified") == 1
